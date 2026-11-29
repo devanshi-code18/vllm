@@ -3,6 +3,8 @@
 """Through `LLM`: a request that names a document in the store reads that
 document's KV from the store instead of prefilling it, with any TP size."""
 
+import os
+
 import pytest
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -12,6 +14,7 @@ from tests.utils import create_new_process_for_each_test, multi_gpu_marks
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.speculative_encoding import (
+    share_document,
     write_document,
 )
 from vllm.inputs import TokensPrompt
@@ -115,3 +118,15 @@ def test_requests_read_document_kv_from_store(tmp_path, tp, kv_cache_dtype, load
         name_1="store",
     )
     assert [r[0] for r in zeros_results] != [r[0] for r in native_results]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA IPC")
+@create_new_process_for_each_test("spawn")
+def test_share_document_refuses_memory_cuda_ipc_cannot_export(tmp_path):
+    """Memory from PyTorch's expandable_segments allocator has no CUDA IPC
+    handle: sharing it fails with the cause, before anything is published."""
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    kv = torch.zeros(2, 2, 16, 2, 8, dtype=torch.bfloat16, device="cuda:0")
+    with pytest.raises(ValueError, match="expandable_segments"):
+        share_document(tmp_path, "doc", list(range(16)), kv)
+    assert not (tmp_path / "doc").exists()
