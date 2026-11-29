@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 
-import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
     get_layers_from_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.determinism.step import batch_invariance_possible
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -241,7 +241,7 @@ def init_attn_backend(
         for layer_name in layer_names:
             attn_backend = attn_layers[layer_name].get_attn_backend()
             if (
-                envs.VLLM_BATCH_INVARIANT
+                batch_invariance_possible()
                 and not attn_backend.supports_batch_invariance()
             ):
                 raise RuntimeError(

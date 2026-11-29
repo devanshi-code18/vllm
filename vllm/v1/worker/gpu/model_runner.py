@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -51,8 +52,13 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     single_pp_stage,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
+from vllm.model_executor.determinism.batch_invariant import set_batch_invariant_step
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
@@ -368,6 +374,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
+        # `--reproducible per-request`: graphs for batch-invariant steps,
+        # captured from the uncompiled model.
+        self.per_request_reproducible = (
+            vllm_config.scheduler_config.reproducible == "per-request"
+        )
+        self.invariant_cudagraph_manager: ModelCudaGraphManager | None = None
 
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
@@ -834,6 +846,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
         )
+        if self.per_request_reproducible:
+            self.invariant_cudagraph_manager = self._make_invariant_cudagraph_manager(
+                cudagraph_mode
+            )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
                 self.cudagraph_manager, self.max_num_tokens
@@ -1230,6 +1246,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
 
+                if capture_decoder and not profile_only:
+                    self._capture_invariant_graphs(input_buffers)
+
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
             torch.accelerator.empty_cache()
@@ -1250,6 +1269,61 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cuda_graph_size / (1 << 30),
         )
         return cuda_graph_size
+
+    def _make_invariant_cudagraph_manager(
+        self, cudagraph_mode: CUDAGraphMode
+    ) -> ModelCudaGraphManager | None:
+        """Graphs for batch-invariant steps, or None to run them eagerly.
+
+        The same descriptors as the default graphs, but captured from the
+        uncompiled model with batch-invariant kernels; piecewise graphs use
+        breakable CUDA graphs (no torch.compile).
+        """
+        # Prototype knob: VLLM_REPRO_INVARIANT_GRAPHS=0 runs invariant steps eagerly.
+        eager = os.environ.get("VLLM_REPRO_INVARIANT_GRAPHS", "1") == "0"
+        if cudagraph_mode == CUDAGraphMode.NONE or eager:
+            return None
+        manager = ModelCudaGraphManager(
+            self.vllm_config,
+            self.device,
+            cudagraph_mode,
+            decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
+                self.decode_query_len
+            ),
+        )
+        manager.use_breakable_cg = cudagraph_mode.has_piecewise_cudagraphs()
+        return manager
+
+    def _capture_invariant_graphs(self, input_buffers: InputBuffers) -> None:
+        manager = self.invariant_cudagraph_manager
+        if manager is None or not manager.needs_capture():
+            return
+        start_time = time.perf_counter()
+        torch.accelerator.empty_cache()
+        start_free = torch.accelerator.get_memory_info()[0]
+        set_batch_invariant_step(True)
+        try:
+            manager.capture(
+                _UncompiledModel(self.model),
+                self.model_state,
+                input_buffers,
+                self.intermediate_tensors,
+                self.block_tables,
+                self.attn_groups,
+                self.kv_cache_config,
+                pcp_manager=self.pcp_manager,
+                use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+                progress_bar_desc="Capturing batch-invariant CUDA graphs",
+            )
+        finally:
+            set_batch_invariant_step(False)
+        torch.accelerator.empty_cache()
+        size = start_free - torch.accelerator.get_memory_info()[0]
+        logger.info(
+            "Invariant graph capturing finished in %.1f secs, took %.2f GiB",
+            time.perf_counter() - start_time,
+            size / (1 << 30),
+        )
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
@@ -1928,6 +2002,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
+        batch_invariant = not dummy_run and scheduler_output.batch_invariant
+        if self.per_request_reproducible:
+            set_batch_invariant_step(batch_invariant)
+        cudagraph_manager = (
+            self.invariant_cudagraph_manager
+            if batch_invariant
+            else self.cudagraph_manager
+        )
+
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
@@ -1936,14 +2019,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             skip_compiled = True
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
-            self.cudagraph_manager,
+            cudagraph_manager,
             num_reqs,
             num_toks,
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or cudagraph_manager is None,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2187,11 +2270,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
-            assert self.cudagraph_manager is not None
+            assert cudagraph_manager is not None
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2209,7 +2292,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_descriptor=batch_descriptor,
                 ubatch_slices=ubatch_slices,
                 slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
+                skip_compiled=skip_compiled or batch_invariant,
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(
@@ -2224,8 +2307,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
+                    assert cudagraph_manager is not None
+                    model_output = cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
                     )
                 else:
@@ -2273,6 +2356,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            batch_invariant=batch_invariant,
         )
 
         if not self.is_last_pp_rank:
@@ -2307,6 +2391,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        if self.per_request_reproducible:
+            set_batch_invariant_step(self.execute_model_state.batch_invariant)
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2660,6 +2746,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    batch_invariant: bool = False
 
 
 class BatchReqState(NamedTuple):
@@ -2694,3 +2781,22 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+class _UncompiledModel:
+    """Calls the model with its torch.compile'd submodules bypassed."""
+
+    def __init__(self, model: nn.Module):
+        self.model = model
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.model, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        ctx = get_forward_context()
+        skip_compiled = ctx.skip_compiled
+        ctx.skip_compiled = True
+        try:
+            return self.model(*args, **kwargs)
+        finally:
+            ctx.skip_compiled = skip_compiled

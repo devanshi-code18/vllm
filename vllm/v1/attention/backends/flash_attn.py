@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 
+from vllm.model_executor.determinism.step import is_batch_invariant
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import (
     VllmJitKernel,
@@ -55,7 +56,6 @@ if is_flash_attn_varlen_func_available():
         get_scheduler_metadata,
         reshape_and_cache_flash,
     )
-import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
     get_current_vllm_config_or_none,
@@ -941,7 +941,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
         max_seq_len = common_attn_metadata.max_seq_len
-        if envs.VLLM_BATCH_INVARIANT:
+        batch_invariant = is_batch_invariant()
+        if batch_invariant:
             max_seq_len = self.model_config.max_model_len
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
@@ -951,9 +952,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         # Disable AOT schedule for spec-decode proposer (not worth the overhead)
         # and for batch invariance (schedule varies with max_seqlen_q/k).
-        aot_schedule = (
-            self.aot_schedule and not fast_build and not envs.VLLM_BATCH_INVARIANT
-        )
+        aot_schedule = self.aot_schedule and not fast_build and not batch_invariant
 
         if self.aot_sliding_window is None:
             self.aot_sliding_window = (-1, -1)
@@ -983,7 +982,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # we only set num_splits when using cuda graphs.
             max_num_splits = self.max_num_splits
 
-        if envs.VLLM_BATCH_INVARIANT:
+        if batch_invariant:
             max_num_splits = 1
 
         max_dcp_context_kv_len = 0
@@ -1224,8 +1223,6 @@ class FlashAttentionImpl(AttentionImpl):
             "Using FlashAttention version %s",
             self.vllm_flash_attn_version,
         )
-        # Cache the batch invariant result for use in forward passes
-        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1820,7 +1817,7 @@ class FlashAttentionImpl(AttentionImpl):
             else None,
             k_descale=layer._k_scale.expand(descale_shape),  # type: ignore[operator]
             v_descale=layer._v_scale.expand(descale_shape),  # type: ignore[operator]
-            num_splits=1 if self.batch_invariant_enabled else 0,
+            num_splits=1 if is_batch_invariant() else 0,
             s_aux=self.sinks,
         )
 

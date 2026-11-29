@@ -324,6 +324,10 @@ class SamplingParams(
     Set to 0 to disable this."""
     seed: int | None = None
     """Random seed to use for the generation."""
+    reproducible: bool = False
+    """Return output bits that do not depend on the other requests batched
+    with this one. Requires `--reproducible per-request` or `all`; sampling
+    with temperature > 0 also requires `seed`."""
     stop: str | list[str] | None = None
     """String(s) that stop the generation when they are generated. The returned
     output will not contain the stop strings."""
@@ -468,6 +472,7 @@ class SamplingParams(
         top_k: int = 0,
         min_p: float = 0.0,
         seed: int | None = None,
+        reproducible: bool = False,
         stop: str | list[str] | None = None,
         stop_token_ids: list[int] | None = None,
         bad_words: list[str] | None = None,
@@ -536,6 +541,7 @@ class SamplingParams(
             top_k=top_k,
             min_p=min_p,
             seed=seed,
+            reproducible=reproducible,
             stop=stop,
             stop_token_ids=stop_token_ids,
             bad_words=bad_words,

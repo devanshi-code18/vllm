@@ -11,6 +11,7 @@ import vllm.kernels  # noqa: F401
 from vllm import envs, ir
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
+from vllm.model_executor.determinism.step import is_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -100,7 +101,7 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if envs.VLLM_BATCH_INVARIANT:
+        if is_batch_invariant():
             assert self.variance_size_override is None, (
                 "Batch invariance is not supported for variance_size_override"
             )

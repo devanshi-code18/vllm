@@ -26,7 +26,7 @@ from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import _SAMPLING_EPS, BeamSearchParams, SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
@@ -192,6 +192,8 @@ class InputProcessor:
                 )
 
             self.validate_logits_processors_params(params)
+            if params.reproducible:
+                self._validate_reproducible(params)
 
             if self.model_config.is_diffusion:
                 # Without --diffusion-config the served canvas is unknown here;
@@ -602,7 +604,9 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=decoder_input.get("cache_salt"),
+            cache_salt=_reproducible_cache_salt(
+                decoder_input.get("cache_salt"), sampling_params
+            ),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,
@@ -610,6 +614,19 @@ class InputProcessor:
             session_id=session_id,
             kv_hints=kv_hints,
         )
+
+    def _validate_reproducible(self, params: SamplingParams) -> None:
+        if self.scheduler_config.reproducible == "off":
+            raise VLLMValidationError(
+                "reproducible=True requires the server to run with "
+                "--reproducible per-request or --reproducible all.",
+                parameter="reproducible",
+            )
+        if params.temperature >= _SAMPLING_EPS and params.seed is None:
+            raise VLLMValidationError(
+                "reproducible=True with temperature > 0 requires a seed.",
+                parameter="seed",
+            )
 
     def _validate_prompt_len(
         self,
@@ -733,3 +750,21 @@ class InputProcessor:
             self._validate_model_input(encoder_input, prompt_type="encoder")
 
         self._validate_model_input(decoder_input, prompt_type="decoder")
+
+
+def _reproducible_cache_salt(
+    cache_salt: str | None, sampling_params: SamplingParams | None
+) -> str | None:
+    """Keep reproducible requests off prefix blocks written by default steps.
+
+    A block computed with the default kernels holds different bits than the
+    batch-invariant kernels would write, so reproducible requests share prefix
+    blocks only among themselves.
+    """
+    if (
+        sampling_params is None
+        or not sampling_params.reproducible
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return cache_salt
+    return f"{cache_salt or ''}\x00reproducible"

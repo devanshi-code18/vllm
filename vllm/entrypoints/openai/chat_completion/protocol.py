@@ -279,6 +279,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
     presence_penalty: float | None = None
     response_format: AnyResponseFormat | None = None
     seed: int | None = Field(None, ge=_INT64_MIN, le=_INT64_MAX)
+    reproducible: bool = Field(
+        default=False,
+        description=(
+            "Return output bits that do not depend on the other requests "
+            "batched with this one. Requires the server to run with "
+            "`--reproducible per-request` or `all`."
+        ),
+    )
     stop: StopParam = []
     stream: bool | None = False
     stream_options: StreamOptions | None = None
@@ -824,6 +832,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             **sampling_params,
             watermarking=self.watermarking,
             seed=self.seed,
+            reproducible=self.reproducible,
             stop=self.stop,
             stop_token_ids=stop_token_ids,
             logprobs=(

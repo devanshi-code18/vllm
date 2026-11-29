@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -115,6 +116,17 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
+        self.per_request_reproducible = (
+            self.scheduler_config.reproducible == "per-request"
+        )
+        # Prototype (v2): steps serve only one class of request, alternating
+        # between reproducible and default requests when both are present.
+        self.isolate_reproducible = (
+            self.per_request_reproducible
+            and os.environ.get("VLLM_REPRO_ISOLATE", "0") == "1"
+        )
+        self._last_step_reproducible = False
+        self._step_class: bool | None = None
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
@@ -804,12 +816,18 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        self._step_class = self._pick_step_class()
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            if not self._in_step_class(request):
+                req_index += 1
+                continue
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -1123,6 +1141,10 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if not self._in_step_class(request):
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1821,6 +1843,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            batch_invariant=self._step_is_batch_invariant(num_scheduled_tokens),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3400,6 +3423,40 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+
+    @staticmethod
+    def _is_reproducible(request: Request) -> bool:
+        params = request.sampling_params
+        return params is not None and params.reproducible
+
+    def _pick_step_class(self) -> bool | None:
+        """Which class this step serves (None: both, in one batch)."""
+        if not self.isolate_reproducible:
+            return None
+        has = {False: False, True: False}
+        for queue in (self.running, self.waiting):
+            for request in queue:
+                has[self._is_reproducible(request)] = True
+                if has[True] and has[False]:
+                    self._last_step_reproducible = not self._last_step_reproducible
+                    return self._last_step_reproducible
+        return None
+
+    def _in_step_class(self, request: Request) -> bool:
+        return self._step_class is None or (
+            self._is_reproducible(request) == self._step_class
+        )
+
+    def _step_is_batch_invariant(self, num_scheduled_tokens: dict[str, int]) -> bool:
+        if not self.per_request_reproducible:
+            return False
+        if self._step_class is not None:
+            return self._step_class
+        for req_id in num_scheduled_tokens:
+            params = self.requests[req_id].sampling_params
+            if params is not None and params.reproducible:
+                return True
+        return False
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int

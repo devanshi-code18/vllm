@@ -114,7 +114,7 @@ from vllm.config.parallel import (
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
 )
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import ReproducibleMode, SchedulerPolicy
 from vllm.config.utils import get_field, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
@@ -842,6 +842,7 @@ class EngineArgs:
 
     async_scheduling: bool | None = SchedulerConfig.async_scheduling
     async_scheduling_depth: int = SchedulerConfig.async_scheduling_depth
+    reproducible: ReproducibleMode = SchedulerConfig.reproducible
 
     stream_interval: int = SchedulerConfig.stream_interval
 
@@ -1850,6 +1851,9 @@ class EngineArgs:
             "--async-scheduling-depth", **scheduler_kwargs["async_scheduling_depth"]
         )
         scheduler_group.add_argument(
+            "--reproducible", **scheduler_kwargs["reproducible"]
+        )
+        scheduler_group.add_argument(
             "--stream-interval", **scheduler_kwargs["stream_interval"]
         )
 
@@ -2291,6 +2295,13 @@ class EngineArgs:
         """
         logging_config = self.create_logging_config()
         configure_logging_if_needed(logging_config)
+
+        if self.reproducible == "all" and not envs.VLLM_BATCH_INVARIANT:
+            # "all" is the global batch-invariant mode; workers inherit the env.
+            os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            envs.disable_envs_cache()
+        elif self.reproducible == "per-request" and envs.VLLM_BATCH_INVARIANT:
+            self.reproducible = "all"
 
         current_platform.pre_register_and_update()
 
@@ -2736,6 +2747,7 @@ class EngineArgs:
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
             stream_interval=self.stream_interval,
+            reproducible=self.reproducible,
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:
@@ -2980,6 +2992,8 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        if self.reproducible == "per-request":
+            _check_per_request_reproducible(config)
 
         return config
 
@@ -3343,3 +3357,22 @@ def _raise_unsupported_error(feature_name: str):
         f"remove {feature_name} from your config."
     )
     raise NotImplementedError(msg)
+
+
+def _check_per_request_reproducible(config: VllmConfig) -> None:
+    unsupported = []
+    if config.parallel_config.tensor_parallel_size > 1:
+        unsupported.append("tensor parallelism")
+    if config.parallel_config.pipeline_parallel_size > 1:
+        unsupported.append("pipeline parallelism")
+    if config.speculative_config is not None:
+        unsupported.append("speculative decoding")
+    if config.lora_config is not None:
+        unsupported.append("LoRA")
+    if not current_platform.is_cuda():
+        unsupported.append(f"platform {current_platform.device_name}")
+    if unsupported:
+        raise ValueError(
+            "--reproducible per-request does not support "
+            f"{', '.join(unsupported)} yet; use --reproducible all."
+        )

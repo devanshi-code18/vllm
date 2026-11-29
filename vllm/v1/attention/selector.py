@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
-import vllm.envs as envs
 from vllm.config.cache import (
     KV_CACHE_DTYPES,
     CacheDType,
     is_known_kv_cache_dtype,
 )
+from vllm.model_executor.determinism.step import batch_invariance_possible
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.backends.registry import (
@@ -170,7 +170,7 @@ def get_attn_backend(
         attn_type=attn_type,
         has_sliding_window=has_sliding_window,
         use_non_causal=vllm_config.attention_config.use_non_causal,
-        use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+        use_batch_invariant=batch_invariance_possible(),
         use_kv_connector=use_kv_connector,
         use_pcp=vllm_config.parallel_config.prefill_context_parallel_size > 1,
         use_adaptive_verification=use_adaptive_verification,
@@ -247,7 +247,10 @@ def _cached_get_mamba_attn_backend(
     assert mamba_type and isinstance(mamba_type, MambaAttentionBackendEnum)
 
     mamba_attn_backend = mamba_type.get_class()
-    if envs.VLLM_BATCH_INVARIANT and not mamba_attn_backend.supports_batch_invariance():
+    if (
+        batch_invariance_possible()
+        and not mamba_attn_backend.supports_batch_invariance()
+    ):
         raise RuntimeError(
             "VLLM batch_invariant mode is not supported for "
             f"{mamba_attn_backend.get_name()}."
