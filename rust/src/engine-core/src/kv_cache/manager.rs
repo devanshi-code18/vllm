@@ -672,6 +672,13 @@ impl KvCacheManager {
         self.coordinator.free(request_id);
     }
 
+    /// Cache the blocks that are only retained once the request is freed
+    /// (Python's `free(request)` / `pop_blocks_for_free(request)` do this
+    /// first). Call before [`Self::free`] or [`Self::pop_blocks_for_free`].
+    pub fn cache_blocks_on_free(&mut self, request: &impl KvRequest) {
+        self.coordinator.cache_blocks_on_free(request);
+    }
+
     /// Remove the blocks that are no longer needed from `blocks` and replace
     /// the removed blocks with null_block.
     pub fn remove_skipped_blocks(

@@ -974,6 +974,7 @@ impl Scheduler {
     /// Free the request's KV blocks, deferring the return to the block
     /// pool when an in-flight GPU step may still write them.
     fn free_request_blocks(&mut self, h: usize) {
+        self.kv_cache_manager.cache_blocks_on_free(&self.requests[h]);
         let request_id = &self.requests[h].request_id;
         if self.request_blocks_can_be_freed(h) {
             self.kv_cache_manager.free(request_id);

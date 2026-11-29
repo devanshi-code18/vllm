@@ -355,6 +355,7 @@ def gen(name, groups, opts, seed, num_steps=80):
             if out is None:
                 # Preempt.
                 running.remove(rid)
+                sync(rid)
                 lines.append(f"free {rid}")
                 manager.free(req)
                 req.num_computed_tokens = 0
@@ -427,6 +428,7 @@ def gen(name, groups, opts, seed, num_steps=80):
         if rng.random() < 0.03:
             # Free everything and reset the prefix cache.
             for rid in running:
+                sync(rid)
                 lines.append(f"free {rid}")
                 manager.free(reqs[rid])
                 reqs[rid].num_computed_tokens = 0

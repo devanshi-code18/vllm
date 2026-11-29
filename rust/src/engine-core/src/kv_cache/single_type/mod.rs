@@ -100,6 +100,8 @@ pub(crate) struct MambaState {
     pub(crate) mamba_cache_mode: Option<MambaCacheMode>,
     pub(crate) num_speculative_blocks: usize,
     pub(crate) has_prefill_checkpoint_blocks: bool,
+    /// Sparse retention caches the latest decode state when freed.
+    pub(crate) keep_decode_resume_state: bool,
     /// Mamba checkpoints follow Eagle's global replay boundary.
     pub(crate) drop_eagle_checkpoint_block: bool,
     pub(crate) cached_blocks_this_step: FxHashSet<BlockHashWithGroupId>,
@@ -950,6 +952,13 @@ impl SingleTypeKvCacheManager {
         }
     }
 
+    /// Cache blocks that are only retained once the request is freed.
+    pub fn cache_blocks_on_free(&mut self, pool: &mut BlockPool, request: &impl KvRequest) {
+        if self.manager_type == ManagerType::Mamba {
+            self.mamba_cache_blocks_on_free(pool, request);
+        }
+    }
+
     /// Free the blocks for the request.
     pub fn free(&mut self, pool: &mut BlockPool, request_id: &str) {
         // Free blocks in reverse order so that the tail blocks are freed first.
@@ -1019,9 +1028,12 @@ impl SingleTypeKvCacheManager {
                 processed_computed_tokens,
                 num_prompt_tokens,
             ),
-            ManagerType::Mamba => {
-                self.mamba_remove_skipped_blocks(pool, request_id, processed_computed_tokens)
-            }
+            ManagerType::Mamba => self.mamba_remove_skipped_blocks(
+                pool,
+                request_id,
+                processed_computed_tokens,
+                num_prompt_tokens,
+            ),
             _ => self.base_remove_skipped_blocks(pool, request_id, processed_computed_tokens),
         }
     }

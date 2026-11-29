@@ -58,8 +58,21 @@ impl SingleTypeKvCacheManager {
         &mut self,
         pool: &mut BlockPool,
         request_id: &str,
-        processed_computed_tokens: usize,
+        mut processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
     ) {
+        if self.mamba.keep_decode_resume_state
+            && let Some(num_prompt_tokens) = num_prompt_tokens
+            && let Some(resume_idx) = self.decode_resume_block_idx(
+                request_id,
+                processed_computed_tokens,
+                num_prompt_tokens,
+            )
+        {
+            // Hold the latest decode-crossed boundary state until the next
+            // boundary is crossed; `cache_blocks_on_free` caches it.
+            processed_computed_tokens = resume_idx * self.block_size + 1;
+        }
         self.base_remove_skipped_blocks(pool, request_id, processed_computed_tokens);
         if !self.mamba.is_align() {
             return;
@@ -83,6 +96,67 @@ impl SingleTypeKvCacheManager {
                 pool.free_blocks([block], false);
             }
         }
+    }
+
+    /// Index of the state block at the latest boundary crossed past the
+    /// prompt, or `None` if there is none.
+    fn decode_resume_block_idx(
+        &self,
+        request_id: &str,
+        processed_tokens: usize,
+        num_prompt_tokens: usize,
+    ) -> Option<usize> {
+        let idx = (processed_tokens / self.block_size) as i64 - 1;
+        if idx < (num_prompt_tokens / self.block_size) as i64 {
+            return None;
+        }
+        let idx = idx as usize;
+        if let Some(&(checkpoint_position, checkpoint_idx)) = self.mamba.checkpoints.get(request_id)
+            && checkpoint_idx == idx
+            && checkpoint_position != (idx + 1) * self.block_size
+        {
+            // A resumed prefill exported an off-boundary checkpoint into it.
+            return None;
+        }
+        Some(idx)
+    }
+
+    /// Cache the held latest decode-crossed boundary state, so a follow-up
+    /// turn resumes there.
+    pub(super) fn mamba_cache_blocks_on_free(
+        &mut self,
+        pool: &mut BlockPool,
+        request: &impl KvRequest,
+    ) {
+        if !self.mamba.keep_decode_resume_state {
+            return;
+        }
+        let request_id = request.request_id();
+        let processed =
+            request.num_computed_tokens().saturating_sub(request.num_in_flight_tokens());
+        let Some(idx) =
+            self.decode_resume_block_idx(request_id, processed, request.num_prompt_tokens())
+        else {
+            return;
+        };
+        let blocks = self.req_to_blocks.get(request_id).map(Vec::as_slice).unwrap_or_default();
+        let num_hashed_tokens = request.block_hashes().len() * pool.hash_block_size;
+        if idx >= blocks.len()
+            || pool.block(blocks[idx]).block_hash.is_some()
+            || num_hashed_tokens < (idx + 1) * self.block_size
+        {
+            return;
+        }
+        let blocks = blocks.to_vec();
+        pool.cache_full_blocks(
+            request,
+            &blocks,
+            idx,
+            idx + 1,
+            self.block_size,
+            self.kv_cache_group_id,
+            None,
+        );
     }
 
     fn needs_internal_checkpoint(

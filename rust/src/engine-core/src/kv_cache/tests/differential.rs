@@ -206,6 +206,9 @@ fn replay(name: &str, text: &str) -> Result<usize, String> {
                 continue;
             }
             "free" => {
+                if let Some(req) = reqs.get(args[1]) {
+                    manager.cache_blocks_on_free(req);
+                }
                 manager.free(args[1]);
                 continue;
             }

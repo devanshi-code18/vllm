@@ -352,6 +352,7 @@ impl Scheduler {
                 // There may be a local cache hit on retry.
                 // (Freed blocks are re-recorded for zeroing when
                 // reallocated, so the skipped blocks need no handling.)
+                self.kv_cache_manager.cache_blocks_on_free(&self.requests[h]);
                 self.kv_cache_manager.free(&request_id);
             }
 

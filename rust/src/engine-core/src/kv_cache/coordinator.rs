@@ -306,6 +306,12 @@ impl KvCacheCoordinator {
         let group_block_sizes = single_type_managers.iter().map(|m| m.block_size).collect();
 
         let retention_interval = kv_cache_config.prefix_cache_retention_interval;
+        for manager in &mut single_type_managers {
+            if manager.manager_type == ManagerType::Mamba {
+                manager.mamba.keep_decode_resume_state =
+                    manager.enable_caching && retention_interval.is_some();
+            }
+        }
         validate_prefix_cache_retention_interval(
             retention_interval,
             scheduler_block_size,
@@ -770,6 +776,15 @@ impl KvCacheCoordinator {
             return true;
         }
         self.block_pool.reset_prefix_cache()
+    }
+
+    /// Cache, per manager, the blocks that are only retained once the
+    /// request is freed. Python's `free(request)` / `pop_blocks_for_free(request)`
+    /// call it first; the scheduler calls it before either.
+    pub fn cache_blocks_on_free(&mut self, request: &impl KvRequest) {
+        for manager in &mut self.single_type_managers {
+            manager.cache_blocks_on_free(&mut self.block_pool, request);
+        }
     }
 
     /// Free the blocks for the request.
