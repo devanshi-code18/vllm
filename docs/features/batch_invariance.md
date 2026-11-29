@@ -119,6 +119,47 @@ for output in outputs:
     print(f"Generated: {generated_text!r}\n")
 ```
 
+## Per-Request Reproducibility
+
+`VLLM_BATCH_INVARIANT=1` makes every request pay for batch invariance. With
+`--reproducible per-request`, only requests that ask for it do:
+
+```bash
+vllm serve Qwen/Qwen3-8B --reproducible per-request
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
+response = client.completions.create(
+    model="Qwen/Qwen3-8B",
+    prompt="The future of AI is",
+    max_tokens=100,
+    temperature=0.7,
+    seed=42,
+    extra_body={"reproducible": True},
+)
+```
+
+Offline, set `reproducible=True` in `SamplingParams` and pass
+`reproducible="per-request"` to `LLM`.
+
+A step that schedules at least one reproducible request runs every request in
+it with the batch-invariant kernels, without `torch.compile`, on a second set of
+CUDA graphs captured at startup. Steps without reproducible requests keep the
+default kernels, `torch.compile` and CUDA graphs. A reproducible request gets
+the same bits as under `VLLM_BATCH_INVARIANT=1`, and shares prefix-cache blocks
+only with other reproducible requests.
+
+`--reproducible` takes:
+
+- `off` (default): requests with `reproducible=True` are rejected.
+- `per-request`: as above. Sampling with `temperature > 0` requires `seed`.
+  Not yet supported with tensor or pipeline parallelism, speculative decoding
+  or LoRA.
+- `all`: same as `VLLM_BATCH_INVARIANT=1`.
+
 ## Tested Models
 
 Batch invariance has been tested and verified on the following models:
