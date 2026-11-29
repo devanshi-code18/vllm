@@ -30,6 +30,7 @@ steps:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
     - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
     - tests/v1/core/rust_core_diff.py
+    - tests/v1/core/rust_core_fuzz.py
     - tests/v1/core/rust_scheduler_plugin.py
     - tests/v1/core/test_rust_core_hash.py
     - tests/v1/core/test_rust_native_input.py
@@ -59,6 +60,9 @@ steps:
     - python3 -m tests.v1.core.rust_core_diff --mode rust-sched --seeds 0-20 --mooncake
     - python3 -m tests.v1.core.rust_core_diff --mode rust-sched --seeds 0-20 --structured
     - python3 -m tests.v1.core.rust_core_diff --mode rust-sched --seeds 0-20 --streaming
+    # Scenario fuzzing (hybrid/Mamba layouts, knobs, engine calls), shrunk on failure.
+    - python3 -m tests.v1.core.rust_core_fuzz --profile all --seeds 0-220 --jobs 4 --shrink
+    - python3 -m tests.v1.core.rust_core_fuzz --profile seeds --seeds 0-60 --jobs 4 --shrink
 
 - label: ":computer: (CPU) Rust Engine Core Trace Replay"
   key: rust-engine-core-trace-replay
