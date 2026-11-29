@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import fcntl
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -32,7 +33,10 @@ from typing import Any
 import pybase64 as base64
 import torch
 
-from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    CudaRTLibrary,
+    cudaIpcMemHandle_t,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.speculative_encoding.store import (  # noqa: E501
     check_document,
 )
@@ -71,6 +75,19 @@ def _start_time(pid: int | str) -> int:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
         return 0
+
+
+def producer_gone(ipc: dict[str, Any]) -> bool:
+    """Whether the process that shared a document has exited (known only
+    when it runs in this process's pid namespace)."""
+    if not ipc.get("pid_namespace") or ipc["pid_namespace"] != pid_namespace():
+        return False
+    return _start_time(int(ipc["pid"])) != ipc.get("start_time")
+
+
+def shared_by_this_process(ipc: dict[str, Any]) -> bool:
+    """CUDA IPC cannot map a handle in the process that exported it."""
+    return ipc.get("pid") == os.getpid() and ipc.get("pid_namespace") == pid_namespace()
 
 
 def _unpublish(path: Path) -> Path:
@@ -247,3 +264,52 @@ def published_meta(folder: Path) -> Iterator[tuple[dict[str, Any], int]]:
     finally:
         os.close(fd)
         os.close(folder_fd)
+
+
+@contextlib.contextmanager
+def map_shared(
+    ipc: dict[str, Any], dtype: torch.dtype, device: torch.device, num_layers: int
+) -> Iterator[torch.Tensor]:
+    """A shared document's K/V `[L, 2, N, num_kv_heads, head_size]`, mapped
+    on `device` (the current device) until the block exits; work queued on
+    the current stream finishes before it is unmapped.
+
+    Raises:
+        ValueError: The document was shared from another host, or its
+            handle does not name at least `num_layers` layers inside the
+            allocation it maps.
+
+    """
+    if ipc.get("host") != host_id():
+        raise ValueError("the document was shared from another host")
+    if shared_by_this_process(ipc):
+        raise ValueError("the document was shared by this process")
+    shape = [int(n) for n in ipc["shape"]]
+    offset = int(ipc["offset"])
+    raw = base64.b64decode(ipc["handle"])
+    if len(shape) != 5 or shape[0] < num_layers or offset < 0 or len(raw) != 128:
+        raise ValueError(f"shared K/V handle describes {shape} at {offset}")
+    nbytes = math.prod(shape) * dtype.itemsize
+    cudart = CudaRTLibrary()
+    try:
+        ptr = cudart.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(raw))
+    except RuntimeError:
+        # A handle that does not map leaves the error for this thread's next
+        # CUDA call (a kernel launch of the step) to report: clear it.
+        cudart.cudaGetLastError()
+        raise
+    try:
+        mapped = int(ptr.value or 0)
+        base, size = _allocation_range(mapped)
+        if mapped + offset + nbytes > base + size:
+            raise ValueError("shared K/V handle runs past its allocation")
+        storage = torch._C._construct_storage_from_data_pointer(
+            mapped + offset, device, nbytes
+        )
+        kv = torch.empty(0, dtype=dtype, device=device)
+        yield kv.set_(storage, 0, shape, torch.empty(shape, device="meta").stride())
+    finally:
+        try:
+            torch.accelerator.current_stream(device).synchronize()
+        finally:
+            cudart.cudaIpcCloseMemHandle(ptr)

@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,10 @@ class StoredDocument:
     head_size: int
     dtype: torch.dtype
     provenance: str
+    # Per publish: tells a republished document from the one scheduled.
+    nonce: str = ""
+    # How to map the K/V on a producer's GPU (shared documents only).
+    ipc: dict | None = None
 
     @property
     def num_tokens(self) -> int:
@@ -126,6 +131,7 @@ def check_document(
         "head_size": head_size,
         "dtype": dtype,
         "provenance": provenance,
+        "nonce": uuid.uuid4().hex,
     }
 
 
@@ -143,7 +149,9 @@ def read_document(store: Path, key: str) -> StoredDocument:
     folder = store / key
     with open(folder / "meta.json", encoding="utf-8") as f:
         meta = json.load(f)
-    if not (folder / "kv.safetensors").is_file():
+    ipc = meta.get("ipc")
+    shared = isinstance(ipc, dict)
+    if not shared and not (folder / "kv.safetensors").is_file():
         raise FileNotFoundError(folder / "kv.safetensors")
     try:
         if meta["format"] != FORMAT:
@@ -156,6 +164,8 @@ def read_document(store: Path, key: str) -> StoredDocument:
             head_size=int(meta["head_size"]),
             dtype=DTYPES[meta["dtype"]],
             provenance=str(meta.get("provenance", "")),
+            nonce=str(meta.get("nonce", "")),
+            ipc=ipc if shared else None,
         )
     except (KeyError, TypeError) as e:
         raise ValueError(f"{folder / 'meta.json'}: missing or invalid {e}") from e

@@ -7,6 +7,7 @@ helpers."""
 import gc
 import json
 import os
+import shutil
 import threading
 import time
 import weakref
@@ -34,6 +35,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.speculative_encoding.reader im
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.speculative_encoding.shared import (  # noqa: E501
     SharedDocument,
+    host_id,
+    pid_namespace,
     published_meta,
 )
 from vllm.forward_context import ForwardContext
@@ -144,13 +147,19 @@ def _write_meta(store, key, text):
         "missing_field",
         "other_model",
         "shared_not_enabled",
+        "shared_from_other_host",
+        "shared_by_exited_process",
+        "shared_by_this_process",
     ],
 )
 def test_prefills_when_document_does_not_apply(tmp_path, case):
     """Every client-chosen key or broken store entry prefills; none fails the
     engine."""
     _publish(tmp_path)
-    scheduler = create_scheduler(_config(tmp_path))
+    extra = {"shared_documents": True} if case.startswith("shared_") else {}
+    if case == "shared_not_enabled":
+        extra = {}
+    scheduler = create_scheduler(_config(tmp_path, **extra))
     # A first request (own salt: no prefix hits) caches the document's metadata.
     _schedule_one(
         scheduler, _request(DOCUMENT + [1], cache_salt="first", request_id="first")
@@ -190,6 +199,20 @@ def test_prefills_when_document_does_not_apply(tmp_path, case):
     elif case.startswith("shared"):
         meta = json.loads((tmp_path / "doc0" / "meta.json").read_text())
         meta["ipc"] = {"host": "another-host"}
+        # This host (on Linux; elsewhere the host check refuses it first).
+        if case == "shared_by_exited_process":
+            meta["ipc"] = {
+                "host": host_id(),
+                "pid": 2**22 + 1,
+                "pid_namespace": pid_namespace(),
+                "start_time": 1,
+            }
+        elif case == "shared_by_this_process":
+            meta["ipc"] = {
+                "host": host_id(),
+                "pid": os.getpid(),
+                "pid_namespace": pid_namespace(),
+            }
         _write_meta(tmp_path, "doc1", json.dumps(meta))
         kwargs["document"] = "doc1"
     _, scheduled, loads = _schedule_one(scheduler, _request(prompt, **kwargs))
@@ -209,6 +232,10 @@ def _corrupt(store, case):
     if case == "deleted":
         kv.unlink()  # gone before the worker reads
         return
+    if case == "republished":  # same tokens and shape, published again
+        shutil.rmtree(store / "doc0")
+        _publish(store)
+        return
     # A file that disagrees with meta.json: other tokens, heads or dtype.
     tokens, heads, dtype = len(DOCUMENT), HEADS, torch.bfloat16
     if case == "other_tokens":
@@ -223,7 +250,7 @@ def _corrupt(store, case):
 
 
 @pytest.mark.parametrize(
-    "case", ["deleted", "other_tokens", "other_heads", "other_dtype"]
+    "case", ["deleted", "republished", "other_tokens", "other_heads", "other_dtype"]
 )
 def test_failed_load_spares_shared_prefix_blocks(tmp_path, case):
     """A request whose load fails reports only the blocks the load writes, so
