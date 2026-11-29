@@ -881,10 +881,12 @@ impl Scheduler {
             .unwrap_or_default();
         let (num_running, num_waiting) = self.get_request_counts();
         let num_deferred = self.deferred_waiting.len();
+        let num_preempted_reqs = std::mem::take(&mut self.num_preempted_reqs);
         Some(SchedulerStats {
             num_running_reqs: num_running,
             num_waiting_reqs: num_waiting - num_deferred,
             num_skipped_waiting_reqs: num_deferred,
+            num_preempted_reqs,
             num_kv_fetch_reqs_by_stage: self.kv_fetch_counts,
             kv_cache_usage: self.kv_cache_manager.usage(),
             prefix_cache_stats,

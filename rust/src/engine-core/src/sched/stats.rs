@@ -183,6 +183,8 @@ pub struct SchedulerStats {
     pub num_waiting_reqs: usize,
     /// waiting requests deferred by transient constraints or a blocked status
     pub num_skipped_waiting_reqs: usize,
+    /// requests preempted since the previous stats, counted at preemption time
+    pub num_preempted_reqs: usize,
     pub num_kv_fetch_reqs_by_stage: KvFetchCounts,
     pub kv_cache_usage: f64,
     pub prefix_cache_stats: PrefixCacheStats,

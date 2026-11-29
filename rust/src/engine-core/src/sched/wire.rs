@@ -82,6 +82,7 @@ impl SchedulerStats {
             num_running_reqs: self.num_running_reqs as u64,
             num_waiting_reqs: self.num_waiting_reqs as u64,
             num_skipped_waiting_reqs: self.num_skipped_waiting_reqs as u64,
+            num_preempted_reqs: self.num_preempted_reqs as u64,
             num_kv_fetch_reqs_by_stage: wire_stats::KvFetchReqsByStage {
                 waiting_to_start: fetch.waiting_to_start as u64,
                 in_progress: fetch.in_progress as u64,

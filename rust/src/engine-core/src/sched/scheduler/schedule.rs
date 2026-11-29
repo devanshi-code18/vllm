@@ -1499,6 +1499,7 @@ impl Scheduler {
         request.num_output_placeholders = 0;
         request.num_preemptions += 1;
         if self.log_stats {
+            self.num_preempted_reqs += 1;
             request.record_event(EngineCoreEventType::Preempted, timestamp);
         }
 

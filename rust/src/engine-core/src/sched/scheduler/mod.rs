@@ -362,6 +362,8 @@ pub struct Scheduler {
     finished_req_ids: IndexSet<String>,
     /// IDs of requests preempted since the last call to schedule().
     reset_preempted_req_ids: IndexSet<String>,
+    /// Preemptions since the last `make_stats()`, for the preemption counter.
+    num_preempted_reqs: usize,
     /// include_finished_set controls whether a separate set of finished
     /// request ids should be included in the EngineCoreOutputs returned
     /// by update_from_outputs(). This is currently used in the multi-engine
@@ -651,6 +653,7 @@ impl Scheduler {
             running: Vec::new(),
             finished_req_ids: IndexSet::new(),
             reset_preempted_req_ids: IndexSet::new(),
+            num_preempted_reqs: 0,
             finished_req_ids_dict: config.include_finished_set.then(IndexMap::new),
             num_waiting_for_streaming_input: 0,
             finished_recving_kv_req_ids: FxHashSet::default(),

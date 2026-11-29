@@ -583,6 +583,7 @@ pub fn scheduler_stats_to_py<'py>(
         intern!(py, "num_skipped_waiting_reqs"),
         stats.num_skipped_waiting_reqs,
     )?;
+    kwargs.set_item(intern!(py, "num_preempted_reqs"), stats.num_preempted_reqs)?;
     let by_stage = PyDict::new(py);
     for (stage, n) in stats.num_kv_fetch_reqs_by_stage.iter() {
         by_stage.set_item(stage, n)?;
