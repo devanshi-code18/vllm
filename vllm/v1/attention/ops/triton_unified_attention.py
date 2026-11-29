@@ -12,8 +12,10 @@ from typing import Any
 
 import torch
 
-import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.determinism.step import (
+    is_batch_invariant as vllm_is_batch_invariant,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
@@ -32,7 +34,6 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 logger = init_logger(__name__)
-is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
 MAX_3D_QUERY_LEN = 8
@@ -1117,6 +1118,7 @@ def unified_attention(
     block_size = v.shape[1]
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
+    is_batch_invariant = vllm_is_batch_invariant()
     num_kv_heads = k.shape[2]
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = q.shape[2]

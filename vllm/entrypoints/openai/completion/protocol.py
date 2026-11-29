@@ -69,6 +69,14 @@ class CompletionRequest(OpenAIBaseModel):
     n: int = 1
     presence_penalty: float | None = None
     seed: int | None = Field(None, ge=_INT64_MIN, le=_INT64_MAX)
+    reproducible: bool = Field(
+        default=False,
+        description=(
+            "Return output bits that do not depend on the other requests "
+            "batched with this one. Requires the server to run with "
+            "`--reproducible per-request` or `all`."
+        ),
+    )
     stop: StopParam = []
     stream: bool | None = False
     stream_options: StreamOptions | None = None
@@ -416,6 +424,7 @@ class CompletionRequest(OpenAIBaseModel):
             **sampling_params,
             watermarking=self.watermarking,
             seed=self.seed,
+            reproducible=self.reproducible,
             stop=self.stop,
             stop_token_ids=stop_token_ids,
             logprobs=None if self.logprob_token_ids else self.logprobs,

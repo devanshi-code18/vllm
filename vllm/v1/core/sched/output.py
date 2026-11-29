@@ -328,6 +328,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # `--reproducible per-request`: some scheduled request asked for
+    # reproducible outputs, so the whole step runs batch-invariant kernels.
+    batch_invariant: bool = False
+
     # Whether no scheduled request can use the drafts proposed after this step
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.

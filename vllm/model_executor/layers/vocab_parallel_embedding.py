@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.distributed import (
     GroupCoordinator,
@@ -21,6 +20,7 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.determinism.step import is_batch_invariant
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -81,7 +81,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and (
+        if is_batch_invariant() and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
             return linear_batch_invariant(x, layer.weight, bias)

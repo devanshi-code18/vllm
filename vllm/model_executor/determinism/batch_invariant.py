@@ -3,12 +3,14 @@
 import math
 import os
 from collections.abc import Callable
-from typing import Any
+from contextlib import ExitStack
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
+from vllm.model_executor.determinism import step as step_state
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
@@ -19,6 +21,9 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 
 def _matmul_launch_metadata(
@@ -1383,7 +1388,15 @@ def _resolve_block_sizes():
         _fp32_num_stages = 2
 
 
-def enable_batch_invariant_mode():
+def enable_batch_invariant_mode(process_wide: bool = True):
+    """Install the batch-invariant aten overrides.
+
+    Args:
+        process_wide: Also set process-wide state read once at startup (cuBLAS
+            workspace env) and the matmul precision flags. False when
+            `--reproducible per-request` toggles only the overrides per step.
+
+    """
     global _batch_invariant_MODE, _batch_invariant_LIB
     global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
     global _NUM_SMS
@@ -1419,8 +1432,9 @@ def enable_batch_invariant_mode():
             # every shape (e.g. narrow MoE router projections), so unquantized
             # Linear layers use the Triton linear_batch_invariant on every
             # CUDA device (see #35404).
-            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
-            os.environ["CUBLASLT_WORKSPACE_SIZE"] = "1"
+            if process_wide:
+                os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
+                os.environ["CUBLASLT_WORKSPACE_SIZE"] = "1"
 
         _resolve_block_sizes()
     elif current_platform.is_xpu():
@@ -1463,6 +1477,11 @@ def enable_batch_invariant_mode():
             "aten::bmm.out", bmm_out_batch_invariant, key, allow_override=True
         )
 
+    if process_wide:
+        _set_invariant_numerics()
+
+
+def _set_invariant_numerics() -> None:
     reduced_precision_val = (False, False)
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
         reduced_precision_val
@@ -1472,6 +1491,135 @@ def enable_batch_invariant_mode():
     )
     if current_platform.is_cuda():
         torch.backends.cuda.preferred_blas_library(backend="cublaslt")
+    # TF32 causes non-deterministic rounding.
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    torch.backends.cudnn.conv.fp32_precision = "ieee"
+    torch.backends.cudnn.rnn.fp32_precision = "ieee"
+
+
+def _get_numerics() -> tuple:
+    matmul = torch.backends.cuda.matmul
+    return (
+        matmul.allow_fp16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction,
+        torch.backends.cuda.preferred_blas_library()
+        if current_platform.is_cuda()
+        else None,
+        matmul.fp32_precision,
+        torch.backends.cudnn.conv.fp32_precision,
+        torch.backends.cudnn.rnn.fp32_precision,
+    )
+
+
+def _restore_numerics(saved: tuple) -> None:
+    matmul = torch.backends.cuda.matmul
+    (
+        matmul.allow_fp16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction,
+        blas,
+        matmul.fp32_precision,
+        torch.backends.cudnn.conv.fp32_precision,
+        torch.backends.cudnn.rnn.fp32_precision,
+    ) = saved
+    if blas is not None:
+        torch.backends.cuda.preferred_blas_library(backend=blas)
+
+
+def disable_batch_invariant_mode() -> None:
+    """Remove the aten overrides installed by `enable_batch_invariant_mode`."""
+    global _batch_invariant_MODE, _batch_invariant_LIB
+    if not _batch_invariant_MODE:
+        return
+    assert _batch_invariant_LIB is not None
+    _batch_invariant_LIB._destroy()
+    _batch_invariant_LIB = None
+    _batch_invariant_MODE = False
+
+
+class _PerRequestState:
+    saved_numerics: tuple | None = None
+    ir_priority: Any = None
+    ir_stack: ExitStack | None = None
+
+
+_per_request_state = _PerRequestState()
+
+
+def init_per_request_batch_invariance(vllm_config: "VllmConfig") -> None:
+    """Prepare `set_batch_invariant_step` for `--reproducible per-request`.
+
+    Invariant steps run the uncompiled model with the IR op priorities that
+    compilation mode NONE resolves, matching `VLLM_BATCH_INVARIANT=1` (which
+    runs without torch.compile wherever the tuned matmul table covers the
+    model).
+    """
+    from vllm.config.compilation import CompilationMode
+
+    resolve_tuned_matmul_configs()
+    _prime_csrc_batch_invariant_launch()
+    step_state._per_request = True
+    cc = vllm_config.compilation_config
+    saved_mode = cc.mode
+    cc.mode = CompilationMode.NONE
+    try:
+        _per_request_state.ir_priority = current_platform.get_default_ir_op_priority(
+            vllm_config
+        )
+    finally:
+        cc.mode = saved_mode
+
+
+def _prime_csrc_batch_invariant_launch() -> None:
+    """Make the vLLM C kernels launch batch-invariantly in this process.
+
+    csrc reads `VLLM_BATCH_INVARIANT` once per process and caches it
+    (`vllm_is_batch_invariant` in csrc/core/utils.hpp), so it cannot follow
+    the step flag. Prime it on: the layernorm kernels only run on invariant
+    steps, since compiled default steps lower RMSNorm through Inductor.
+    """
+    if not current_platform.is_cuda_alike():
+        return
+    import vllm._custom_ops as ops
+
+    saved = os.environ.get("VLLM_BATCH_INVARIANT")
+    os.environ["VLLM_BATCH_INVARIANT"] = "1"
+    try:
+        x = torch.zeros(1, 16, device="cuda", dtype=torch.bfloat16)
+        w = torch.ones(16, device="cuda", dtype=torch.bfloat16)
+        ops.rms_norm(torch.empty_like(x), x, w, 1e-6)
+        ops.fused_add_rms_norm(x, torch.zeros_like(x), w, 1e-6)
+        torch.accelerator.synchronize()
+    finally:
+        if saved is None:
+            del os.environ["VLLM_BATCH_INVARIANT"]
+        else:
+            os.environ["VLLM_BATCH_INVARIANT"] = saved
+
+
+def set_batch_invariant_step(invariant: bool) -> None:
+    """Switch the per-call kernel choice for the next step.
+
+    Only acts on transitions, so consecutive steps of one kind cost nothing.
+    """
+    if invariant == step_state._step_invariant:
+        return
+    assert step_state._per_request
+    state = _per_request_state
+    if invariant:
+        state.saved_numerics = _get_numerics()
+        _set_invariant_numerics()
+        enable_batch_invariant_mode(process_wide=False)
+        state.ir_stack = ExitStack()
+        if state.ir_priority is not None:
+            state.ir_stack.enter_context(state.ir_priority.set_priority())
+    else:
+        assert state.ir_stack is not None and state.saved_numerics is not None
+        state.ir_stack.close()
+        state.ir_stack = None
+        disable_batch_invariant_mode()
+        _restore_numerics(state.saved_numerics)
+        state.saved_numerics = None
+    step_state._step_invariant = invariant
 
 
 def override_envs_for_invariance():
@@ -1518,14 +1666,14 @@ def override_envs_for_invariance():
         inductor_config.batch_invariant = True
 
 
-def init_batch_invariance():
+def init_batch_invariance(vllm_config: "VllmConfig | None" = None):
     # this will hit all the csrc overrides as well
     if envs.VLLM_BATCH_INVARIANT:
         resolve_tuned_matmul_configs()
         override_envs_for_invariance()
         enable_batch_invariant_mode()
-
-        # Disable TF32 for batch invariance - it causes non-deterministic rounding
-        torch.backends.cuda.matmul.fp32_precision = "ieee"
-        torch.backends.cudnn.conv.fp32_precision = "ieee"
-        torch.backends.cudnn.rnn.fp32_precision = "ieee"
+    elif (
+        vllm_config is not None
+        and vllm_config.scheduler_config.reproducible == "per-request"
+    ):
+        init_per_request_batch_invariance(vllm_config)
