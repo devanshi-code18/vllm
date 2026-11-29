@@ -60,7 +60,6 @@ def _config(store, **extra):
         block_size=BLOCK_SIZE,
         max_num_batched_tokens=256,
         kv_connector="SpeculativeEncodingConnector",
-        kv_connector_module_path=SpeculativeEncodingConnector.__module__,
         kv_role="kv_both",
         kv_connector_extra_config={"store": str(store), **extra},
     )
