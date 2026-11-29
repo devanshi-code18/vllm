@@ -335,11 +335,10 @@ pub fn is_mamba_prefill_checkpoint_valid(
     };
     assert!(checkpoint_alignment > 0);
 
-    // Python floor division: `(0 - 1) // n == -1`.
-    let initial_state_col = (query_start as i64 - 1).div_euclid(mamba_block_size as i64);
     let checkpoint_col = cdiv(query_end, mamba_block_size) as i64 - 2;
     query_start.is_multiple_of(hash_block_size)
-        && checkpoint_col > initial_state_col
+        // A mid-block query may export into its first column (private copy).
+        && checkpoint_col >= (query_start / mamba_block_size) as i64
         && query_start + hash_block_size <= checkpoint_position
         && query_start < checkpoint_position
         && checkpoint_position < query_end

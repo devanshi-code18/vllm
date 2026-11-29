@@ -169,6 +169,10 @@ impl SingleTypeKvCacheManager {
         hash_block_size: usize,
     ) -> bool {
         let checkpoint_idx = cdiv(query_end, self.block_size) as i64 - 2;
+        // Mid-block resume: the checkpoint goes in the resumed block, which is
+        // private to the request and read before the forward overwrites it.
+        let reuses_resumed_block = !query_start.is_multiple_of(self.block_size)
+            && checkpoint_idx == (query_start / self.block_size) as i64;
         let num_speculative_blocks = self.mamba.num_speculative_blocks as i64;
         let hash_alignment = self.prefill_checkpoint_alignment();
         let has_prefill_checkpoint_blocks = self.mamba.has_prefill_checkpoint_blocks;
@@ -186,7 +190,8 @@ impl SingleTypeKvCacheManager {
                 hash_alignment,
             )
             && checkpoint_idx >= 0
-            && (checkpoint_idx >= blocks.len() as i64
+            && (reuses_resumed_block
+                || checkpoint_idx >= blocks.len() as i64
                 || blocks[checkpoint_idx as usize] == NULL_BLOCK_ID
                 || (allocated && checkpoint_idx >= blocks.len() as i64 - num_speculative_blocks))
     }
