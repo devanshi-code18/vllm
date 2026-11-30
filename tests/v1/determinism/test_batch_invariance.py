@@ -1069,6 +1069,58 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
         )
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="FA3 picks its head-dim-64 kernel from max_seqlen_q only on Hopper",
+)
+@pytest.mark.timeout(600)
+def test_head_dim_64_logprobs_bitwise_alone_vs_mixed_batch():
+    """A head-dim-64 FA3 request must decode the same bits alone and next to
+    other requests' prefill chunks, see #70717."""
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    max_tokens = 16
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+
+    def prompt(num_tokens: int) -> TokensPrompt:
+        ids = [rng.randint(1000, 30000) for _ in range(num_tokens)]
+        return TokensPrompt(prompt_token_ids=ids)
+
+    # Longer than one 192-key tile, so 128- and 192-key tiles round differently.
+    targets = [prompt(rng.randint(256, 512)) for _ in range(4)]
+    fillers = [prompt(rng.randint(256, 512)) for _ in range(4)]
+
+    sp = SamplingParams(
+        temperature=0.0, max_tokens=max_tokens, logprobs=1, ignore_eos=True
+    )
+    llm = LLM(
+        model=model,
+        attention_config={"backend": "FLASH_ATTN"},
+        max_model_len=1024,
+        max_num_batched_tokens=256,
+        max_num_seqs=len(targets) + len(fillers),
+        gpu_memory_utilization=0.4,
+        enable_prefix_caching=False,
+    )
+    try:
+        alone = [
+            _extract_step_logprobs(llm.generate([p], sp, use_tqdm=False)[0])
+            for p in targets
+        ]
+        outputs = llm.generate(targets + fillers, sp, use_tqdm=False)
+        batched = [_extract_step_logprobs(o) for o in outputs[: len(targets)]]
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    for i, ((lp1, tok1), (lpN, tokN)) in enumerate(zip(alone, batched)):
+        assert len(tok1) == max_tokens and len(tokN) == max_tokens
+        assert tok1 == tokN, f"Prompt {i}: tokens differ: {tok1} vs {tokN}"
+        assert torch.equal(lp1, lpN), (
+            f"Prompt {i}: logprobs differ alone vs batched; "
+            f"max abs diff {(lp1 - lpN).abs().max():.3e}"
+        )
+
+
 def LLM_with_max_seqs(
     model: str,
     max_num_seqs: int,
