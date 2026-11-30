@@ -166,8 +166,21 @@ impl SingleTypeKvCacheManager {
         // num_tokens can include draft tokens that will later be rejected.
         let num_required_blocks = cdiv(num_tokens, self.block_size) + num_speculative_blocks;
         let num_req_blocks = self.req_blocks_entry(request_id).len();
-        let mut num_new_blocks =
-            num_required_blocks as i64 - new_computed_blocks.len() as i64 - num_req_blocks as i64;
+        let mut num_held_blocks = (new_computed_blocks.len() + num_req_blocks) as i64;
+        let mut num_external_blocks = 0;
+        if total_computed_tokens > num_local_computed_tokens
+            && !self.num_cached_block.contains_key(request_id)
+        {
+            // `allocate_external_computed_blocks` pulls the boundary state
+            // block; the cap below only covers `allocate_new_blocks`.
+            let num_computed_blocks = cdiv(total_computed_tokens, self.block_size) as i64;
+            let num_skipped_blocks = self
+                .get_num_skipped_tokens(total_computed_tokens)
+                .div_euclid(self.block_size as i64);
+            num_external_blocks = num_computed_blocks - num_skipped_blocks.max(num_held_blocks);
+            num_held_blocks = num_computed_blocks;
+        }
+        let mut num_new_blocks = num_required_blocks as i64 - num_held_blocks;
         let has_partial_hit = self
             .has_partial_local_hit(new_computed_blocks, num_local_computed_tokens)
             || self.partial_hit_reqs.contains_key(request_id);
@@ -217,7 +230,7 @@ impl SingleTypeKvCacheManager {
 
         let num_evictable_computed_blocks =
             Self::get_num_evictable_blocks(pool, new_computed_blocks);
-        num_new_blocks + num_evictable_computed_blocks
+        num_new_blocks + num_external_blocks + num_evictable_computed_blocks
     }
 
     pub(super) fn mamba_allocate_new_blocks(
