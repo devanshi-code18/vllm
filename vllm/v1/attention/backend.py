@@ -223,6 +223,21 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_batch_invariance_for_layer(
+        cls,
+        head_size: int,
+        has_sliding_window: bool,
+        has_sink: bool,
+        device_capability: "DeviceCapability",
+    ) -> bool:
+        """Whether a layer with this config is batch invariant on this backend.
+
+        Backends that are invariant for only some layers override this, so
+        selection falls through to another backend for the rest.
+        """
+        return cls.supports_batch_invariance()
+
+    @classmethod
     def supports_kv_connector(cls) -> bool:
         return True
 
@@ -355,7 +370,9 @@ class AttentionBackend(ABC):
             invalid_reasons.append("non-causal attention not supported")
         if use_mla and use_non_causal and use_dcp and not cls.supports_non_causal_dcp():
             invalid_reasons.append("non-causal MLA attention with DCP not supported")
-        if use_batch_invariant and not cls.supports_batch_invariance():
+        if use_batch_invariant and not cls.supports_batch_invariance_for_layer(
+            head_size, has_sliding_window, has_sink, device_capability
+        ):
             invalid_reasons.append("batch invariance not supported")
         if use_kv_connector and not cls.supports_kv_connector():
             invalid_reasons.append("KV connector not supported")

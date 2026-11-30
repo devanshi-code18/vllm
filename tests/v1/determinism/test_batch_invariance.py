@@ -1014,7 +1014,7 @@ def test_online_fp8_moe_logprobs_bitwise_bs1_vs_bsN():
 
 @pytest.mark.skipif(
     not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
-    reason="FA3 drops covered sliding windows only on CUDA Hopper",
+    reason="Hopper serves sliding-window and full layers on different backends",
 )
 @pytest.mark.timeout(600)
 def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
@@ -1041,7 +1041,6 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
     )
     llm = LLM(
         model=model,
-        attention_config={"backend": "FLASH_ATTN"},
         compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"},
         max_model_len=max_model_len,
         max_num_batched_tokens=256,
@@ -1118,6 +1117,52 @@ def test_head_dim_64_logprobs_bitwise_alone_vs_mixed_batch():
         assert torch.equal(lp1, lpN), (
             f"Prompt {i}: logprobs differ alone vs batched; "
             f"max abs diff {(lp1 - lpN).abs().max():.3e}"
+        )
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="guards FA3's sliding-window prefill, which runs only on Hopper",
+)
+@pytest.mark.timeout(900)
+def test_sliding_window_prefix_cache_hit_matches_miss():
+    """A prefix-cache hit must decode the same bits as the miss that cached it
+    and as the same prompt next to other prefills, see #70717."""
+    model = "openai/gpt-oss-20b"
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+
+    def prompt(num_tokens: int) -> TokensPrompt:
+        ids = [rng.randint(1000, 30000) for _ in range(num_tokens)]
+        return TokensPrompt(prompt_token_ids=ids)
+
+    # A repeat reuses 128 of 181 tokens, so the hit's chunk starts mid-tile
+    # in FA3's 24-token query tile for gpt-oss.
+    target = prompt(181)
+    fillers = [prompt(rng.randint(100, 400)) for _ in range(4)]
+    sp = SamplingParams(temperature=0.0, max_tokens=32, logprobs=1, ignore_eos=True)
+    llm = LLM(
+        model=model,
+        max_model_len=1024,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=True,
+    )
+    try:
+        miss = llm.generate([target], sp, use_tqdm=False)[0]
+        hit = llm.generate([target], sp, use_tqdm=False)[0]
+        batched = llm.generate([target] + fillers, sp, use_tqdm=False)[0]
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    assert hit.num_cached_tokens, hit.num_cached_tokens
+    lp_miss, tok_miss = _extract_step_logprobs(miss)
+    for name, out in (("hit", hit), ("batched", batched)):
+        lp, tok = _extract_step_logprobs(out)
+        assert tok == tok_miss, f"{name}: tokens differ from the miss"
+        assert torch.equal(lp, lp_miss), (
+            f"{name}: logprobs differ from the miss; "
+            f"max abs diff {(lp - lp_miss).abs().max():.3e}"
         )
 
 

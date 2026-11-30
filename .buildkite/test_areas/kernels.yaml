@@ -905,6 +905,7 @@ steps:
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_two_sided.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
   - vllm/v1/attention/backends/flashinfer.py
+  - vllm/v1/attention/backends/flash_attn.py
   - vllm/v1/attention/backends/mla/cutlass_mla.py
   - vllm/v1/attention/backends/mla/flashinfer_mla.py
   - vllm/v1/attention/selector.py
@@ -921,6 +922,7 @@ steps:
   - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
   - csrc/ops.h
   - csrc/torch_bindings.cpp
+  - tests/kernels/attention/test_attention_selector.py
   - tests/kernels/attention/test_flashinfer_mla_decode.py
   - tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
   - tests/kernels/attention/test_cache.py

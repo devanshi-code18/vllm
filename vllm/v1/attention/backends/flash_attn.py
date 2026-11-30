@@ -488,6 +488,22 @@ class FlashAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_batch_invariance_for_layer(
+        cls,
+        head_size: int,
+        has_sliding_window: bool,
+        has_sink: bool,
+        device_capability: DeviceCapability,
+    ) -> bool:
+        # FA3's windowed prefill bits depend on where the chunk starts, so
+        # chunked-prefill splits and prefix-cache hits change them.
+        return not (
+            has_sliding_window
+            and device_capability.major == 9
+            and get_flash_attn_version(head_size=head_size, has_sinks=has_sink) == 3
+        )
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return True
 

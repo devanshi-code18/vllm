@@ -867,3 +867,80 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@blackwell_only
+@pytest.mark.parametrize(
+    ("capability", "head_size", "has_sliding_window", "has_sink", "declined"),
+    [
+        (DeviceCapability(9, 0), 64, True, True, True),  # gpt-oss window layer
+        (DeviceCapability(9, 0), 256, True, False, True),  # gemma-2 window layer
+        (DeviceCapability(9, 0), 64, False, True, False),  # gpt-oss full layer
+        (DeviceCapability(8, 0), 64, True, False, False),  # FA2
+        (DeviceCapability(10, 0), 256, True, False, False),  # FA4 -> FA2 under BI
+    ],
+)
+def test_flash_attn_batch_invariance_declines_fa3_sliding_window(
+    capability, head_size, has_sliding_window, has_sink, declined, monkeypatch
+):
+    """FA3's windowed prefill bits depend on where a chunk starts, so under batch
+    invariance FLASH_ATTN declines sliding-window layers on Hopper only."""
+    import vllm.envs as envs
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm.vllm_flash_attn import flash_attn_interface
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    with (
+        patch.object(
+            type(current_platform), "get_device_capability", return_value=capability
+        ),
+        patch.object(
+            flash_attn_interface, "is_fa_version_supported", return_value=True
+        ),
+        set_current_vllm_config(VllmConfig()),
+    ):
+        reasons = FlashAttentionBackend.validate_configuration(
+            head_size=head_size,
+            dtype=torch.bfloat16,
+            kv_cache_dtype=None,
+            block_size=None,
+            use_mla=False,
+            has_sink=has_sink,
+            use_sparse=False,
+            use_mm_prefix=False,
+            use_per_head_quant_scales=False,
+            device_capability=capability,
+            attn_type=AttentionType.DECODER,
+            has_sliding_window=has_sliding_window,
+            use_batch_invariant=True,
+        )
+    assert ("batch invariance not supported" in reasons) == declined
+
+
+@blackwell_only
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("has_sliding_window", [False, True])
+def test_hopper_batch_invariance_selects_triton_for_sliding_window(
+    batch_invariant, has_sliding_window, monkeypatch, hopper_selection
+):
+    """gpt-oss layers on Hopper: under batch invariance the sliding-window ones
+    fall to TRITON_ATTN, the full-attention ones keep FLASH_ATTN."""
+    import vllm.envs as envs
+    from vllm.vllm_flash_attn import flash_attn_interface
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    with (
+        patch.object(
+            flash_attn_interface, "is_fa_version_supported", return_value=True
+        ),
+        set_current_vllm_config(VllmConfig()),
+    ):
+        backend = get_attn_backend(
+            64,
+            torch.bfloat16,
+            None,
+            has_sink=True,
+            has_sliding_window=has_sliding_window,
+        )
+    expected = batch_invariant and has_sliding_window
+    assert backend.get_name() == ("TRITON_ATTN" if expected else "FLASH_ATTN")
