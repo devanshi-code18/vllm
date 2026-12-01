@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer's batch-invariant FP8 per-tensor MoE for VLLM_BATCH_INVARIANT=1."""
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -23,32 +25,29 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.utils.flashinfer import has_flashinfer_batch_invariant_fp8_moe
 
-# FlashInfer's class needs 16-byte e4m3 rows of the activations and weights.
+if TYPE_CHECKING:
+    from flashinfer.fused_moe import MoEWeightPack
+
+# FlashInfer's class needs 16-byte e4m3 rows of the activations and weights,
+# at most 16 experts per token and at most 1024 experts.
 _ROW_ALIGN = 16
-
-
-def interleave_w13_for_flashinfer_batch_invariant(w13: torch.Tensor) -> torch.Tensor:
-    """Reorder vLLM's `[E, 2I, H]` w13 (gate rows, then up rows) into the GEMM1
-    weight of FlashInfer's class (up and gate rows interleaved). A row
-    permutation: the FP8 bytes are kept."""
-    from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
-
-    gate, up = w13.chunk(2, dim=1)
-    return interleave_fc1(torch.cat([up, gate], dim=1))
+_MAX_TOP_K = 16
+_MAX_EXPERTS = 1024
 
 
 class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
     """FlashInfer's `BatchInvariantFp8PerTensorConfig` MoE (FlashInfer >= 0.7.6)
-    on SM100 / SM103 / SM107, used only under VLLM_BATCH_INVARIANT=1.
+    on SM100 / SM103 / SM107, selected by `--moe-backend
+    flashinfer_batch_invariant` under VLLM_BATCH_INVARIANT=1.
 
     A token's output bits depend only on its own FP8 row, its top-k experts and
     routing weights: every tile config the class picks for a batch gives the
     same bits, and it adds up the top-k expert outputs in slot order in fp32.
-    vLLM's router picks the experts; the checkpoint's FP8 weights and scales
-    are used as loaded.
+    vLLM's router picks the experts. The class reads the e4m3 weights and
+    per-expert scales vLLM prepares for every FP8 MoE backend.
     """
 
-    kept_constants = ("_m_inter",)
+    kept_constants: tuple[str, ...] = ("_m_inter",)
 
     def __init__(
         self,
@@ -91,7 +90,7 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
         # as vLLM's static quantization multiplies by the scale's reciprocal.
         assert quant_config.a2_scale is not None
         self._m_inter = (1.0 / quant_config.a2_scale.float()).reshape(1)
-        self._weights = None
+        self._weights: MoEWeightPack | None = None
 
     @staticmethod
     def is_supported_config(
@@ -101,22 +100,48 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        name = "FlashInfer's batch-invariant MoE"
         if not envs.VLLM_BATCH_INVARIANT:
-            return (
-                False,
-                "FlashInfer's batch-invariant MoE needs VLLM_BATCH_INVARIANT=1",
-            )
+            return False, f"{name} needs VLLM_BATCH_INVARIANT=1"
         if (
             moe_config.hidden_dim % _ROW_ALIGN
             or moe_config.intermediate_size_per_partition % _ROW_ALIGN
         ):
             return False, (
-                "FlashInfer's batch-invariant MoE needs hidden and intermediate "
-                f"sizes that are multiples of {_ROW_ALIGN}"
+                f"{name} needs hidden and intermediate sizes that are multiples "
+                f"of {_ROW_ALIGN}"
             )
+        if moe_config.experts_per_token > _MAX_TOP_K:
+            return False, f"{name} supports at most {_MAX_TOP_K} experts per token"
+        if moe_config.num_experts > _MAX_EXPERTS:
+            return False, f"{name} supports at most {_MAX_EXPERTS} experts"
+        if (
+            moe_config.swiglu_limit is not None
+            or moe_config.swiglu_alpha is not None
+            or moe_config.swiglu_beta is not None
+        ):
+            return False, f"{name} does not apply SwiGLU alpha/beta/limit"
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+
+    @staticmethod
+    def convert_fp8_weights(
+        layer: torch.nn.Module,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reorder vLLM's `[E, 2I, H]` w13 (gate rows, then up rows) into the
+        GEMM1 weight of FlashInfer's class (up and gate rows interleaved). A row
+        permutation: the FP8 bytes are kept."""
+        from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
+
+        gate, up = w13.chunk(2, dim=1)
+        return interleave_fc1(torch.cat([up, gate], dim=1)), w2, w13_scale, w2_scale
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -178,8 +203,9 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
         assert qc.w1_scale is not None and qc.w2_scale is not None
         assert qc.a1_scale is not None and qc.a2_scale is not None
         chain = activation_of(SwiGLU())
-        # The checkpoint's bytes and dequantization scales, as loaded: FlashInfer's
-        # prepare_weights() takes bf16 experts and would requantize them.
+        # The class's weight view built from vLLM's prepared FP8 weights and
+        # scales: FlashInfer's prepare_weights() takes bf16 experts and would
+        # quantize them again.
         weights = MoEWeightsE4M3(
             w1q=layer.w13_weight,
             w2q=layer.w2_weight,
@@ -241,5 +267,9 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
             topk_ids.to(torch.int32),
             topk_weights.to(torch.float32),
             routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+            output=output,
         )
-        output.copy_(self._layer(pack, self._weights))
+        # FlashInfer 0.7.6's batch-invariant runner returns its own buffer.
+        result = self._layer(pack, self._weights)
+        if result is not output:
+            output.copy_(result)

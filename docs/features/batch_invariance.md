@@ -158,10 +158,11 @@ When batch invariance is enabled, vLLM:
 5. On CUDA devices with tuned matmul table entries for the model's bf16 unquantized forward linear layers (Ada, Hopper, Blackwell),
    runs without `torch.compile` using breakable CUDA graphs so tile configs follow the runtime batch size; set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
-7. On SM100, SM103 and SM107 with FlashInfer >= 0.7.6, runs FP8 MoE layers with static per-tensor weight and input scales
-   (for example `nm-testing/Qwen3-30B-A3B-Fp8-v1`) on FlashInfer's batch-invariant MoE (`BatchInvariantFp8PerTensorConfig`)
-   instead of the Triton fused MoE kernel, without expert parallelism. Block-scaled and dynamically quantized FP8 MoE stay on
-   Triton. `--moe-backend triton` keeps the Triton kernel.
+7. With `--moe-backend flashinfer_batch_invariant` on SM100, SM103 and SM107 (FlashInfer >= 0.7.6), runs FP8 MoE layers with
+   static per-tensor weight and input scales (for example `nm-testing/Qwen3-30B-A3B-Fp8-v1`) on FlashInfer's batch-invariant
+   MoE (`BatchInvariantFp8PerTensorConfig`) instead of the Triton fused MoE kernel. It is opt-in because it computes different
+   bits than the Triton kernel. Block-scaled FP8, dynamic activation scales, SwiGLU alpha/beta/limit, Llama 4 routing and
+   expert parallelism are refused.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

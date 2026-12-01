@@ -139,6 +139,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
+    "flashinfer_batch_invariant",
     "marlin",
     "humming",
     "triton_unfused",
@@ -375,6 +376,10 @@ class KernelConfig:
       expert-parallel mega-MoE with the DeepGEMM megakernel, which consumes an
       MXFP4 checkpoint verbatim (Blackwell, requires expert parallel;
       DeepSeek-V4 only)
+    - "flashinfer_batch_invariant": Under `VLLM_BATCH_INVARIANT=1`, use
+      FlashInfer's batch-invariant MoE for FP8 experts with static per-tensor
+      scales on Blackwell (SM100/SM103/SM107). It computes different bits
+      than the default batch-invariant Triton path
     - "marlin": Use Marlin kernels (weight-only quantization)
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels

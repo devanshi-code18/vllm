@@ -9,6 +9,7 @@ from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm import envs
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     convert_to_fp8_moe_kernel_format,
@@ -28,6 +29,8 @@ from vllm.utils.flashinfer import has_flashinfer_batch_invariant_fp8_moe
 # Qwen3-30B-A3B's experts.
 E, TOPK, HIDDEN, INTER = 128, 8, 2048, 768
 MAX_TOKENS = 512
+OPT_IN = "flashinfer_batch_invariant"
+PER_TENSOR = (kFp8StaticTensorSym, kFp8StaticTensorSym)
 
 requires_flashinfer_moe = pytest.mark.skipif(
     not has_flashinfer_batch_invariant_fp8_moe(),
@@ -59,6 +62,21 @@ def _skewed_routing(m: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     return weights, ids
 
 
+def _moe_config(moe_backend: str = OPT_IN, **overrides):
+    moe_config = make_dummy_moe_config(
+        num_experts=E,
+        experts_per_token=TOPK,
+        hidden_dim=HIDDEN,
+        intermediate_size=INTER,
+        max_num_tokens=MAX_TOKENS,
+    )
+    moe_config.routing_method = RoutingMethodType.Renormalize
+    moe_config.moe_backend = moe_backend
+    for name, value in overrides.items():
+        setattr(moe_config, name, value)
+    return moe_config
+
+
 def _make_moe():
     """A static per-tensor FP8 MoE layer as the FP8 MoE methods build it, with
     the kernel the FP8 oracle selects for it."""
@@ -75,21 +93,21 @@ def _make_moe():
     gate, up = (x @ w13_bf16[0].t()).float().chunk(2, dim=-1)
     a2_scale = ((torch.nn.functional.silu(gate) * up).abs().amax() / 448.0).reshape(1)
 
-    moe_config = make_dummy_moe_config(
-        num_experts=E,
-        experts_per_token=TOPK,
-        hidden_dim=HIDDEN,
-        intermediate_size=INTER,
-        max_num_tokens=MAX_TOKENS,
-    )
-    backend, experts_cls = select_fp8_moe_backend(
-        moe_config, kFp8StaticTensorSym, kFp8StaticTensorSym
-    )
+    moe_config = _moe_config()
+    backend, experts_cls = select_fp8_moe_backend(moe_config, *PER_TENSOR)
     layer = torch.nn.Module()
     # The kernel's layout (FlashInfer interleaves the w13 rows); the reference
     # reads the checkpoint layout.
     w13_k, w2_k, w13_scale_k, w2_scale_k = convert_to_fp8_moe_kernel_format(
-        backend, layer, w13, w2, w13_scale, w2_scale, a1_scale, a2_scale
+        backend,
+        layer,
+        w13,
+        w2,
+        w13_scale,
+        w2_scale,
+        a1_scale,
+        a2_scale,
+        experts_cls=experts_cls,
     )
     layer.w13_weight = torch.nn.Parameter(w13_k, requires_grad=False)
     layer.w2_weight = torch.nn.Parameter(w2_k, requires_grad=False)
@@ -125,31 +143,42 @@ def vllm_config():
 
 
 @requires_flashinfer_moe
-def test_oracle_selects_flashinfer_only_under_batch_invariance(
-    monkeypatch, vllm_config
-):
-    """Static per-tensor FP8 MoE takes FlashInfer's class under
-    VLLM_BATCH_INVARIANT=1; default mode and block-FP8 are unchanged."""
-    moe_config = make_dummy_moe_config(
-        num_experts=E,
-        experts_per_token=TOPK,
-        hidden_dim=HIDDEN,
-        intermediate_size=INTER,
-    )
-    per_tensor = (kFp8StaticTensorSym, kFp8StaticTensorSym)
-    block = (kFp8Static128BlockSym, kFp8Dynamic128Sym)
-
+def test_flashinfer_is_opt_in(monkeypatch, vllm_config):
+    """`--moe-backend flashinfer_batch_invariant` selects FlashInfer's class
+    under VLLM_BATCH_INVARIANT=1; "auto" keeps today's backends in both modes."""
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    default, _ = select_fp8_moe_backend(moe_config, *per_tensor)
-    assert default != Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
+    selected, _ = select_fp8_moe_backend(_moe_config("auto"), *PER_TENSOR)
+    assert selected == Fp8MoeBackend.FLASHINFER_TRTLLM
+    with pytest.raises(ValueError, match="needs VLLM_BATCH_INVARIANT=1"):
+        select_fp8_moe_backend(_moe_config(), *PER_TENSOR)
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    selected, _ = select_fp8_moe_backend(moe_config, *per_tensor)
-    assert selected == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
-    selected, _ = select_fp8_moe_backend(moe_config, *block)
+    selected, _ = select_fp8_moe_backend(_moe_config("auto"), *PER_TENSOR)
     assert selected == Fp8MoeBackend.TRITON
+    selected, _ = select_fp8_moe_backend(_moe_config(), *PER_TENSOR)
+    assert selected == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
+
+
+@requires_flashinfer_moe
+@pytest.mark.parametrize(
+    "overrides,quant_keys",
+    [
+        ({"swiglu_limit": 7.0}, PER_TENSOR),
+        ({"swiglu_alpha": 1.702}, PER_TENSOR),
+        ({"routing_method": RoutingMethodType.Llama4}, PER_TENSOR),
+        ({}, (kFp8Static128BlockSym, kFp8Dynamic128Sym)),
+    ],
+    ids=["swiglu_limit", "swiglu_alpha", "llama4", "block_fp8"],
+)
+def test_flashinfer_refuses_what_it_does_not_compute(
+    batch_invariant, vllm_config, overrides, quant_keys
+):
+    """Configs whose math the class does not implement are refused at
+    selection instead of computing a different MoE."""
+    with pytest.raises(ValueError):
+        select_fp8_moe_backend(_moe_config(**overrides), *quant_keys)
 
 
 @requires_flashinfer_moe
@@ -196,8 +225,8 @@ def _reference(layer_inputs, topk_weights, topk_ids):
 def test_flashinfer_fp8_moe_matches_quantized_reference(
     batch_invariant, vllm_config, workspace_init
 ):
-    """The checkpoint's FP8 bytes and scales reach the kernel as loaded: the
-    output matches fp32 math of the same quantized model."""
+    """The kernel reads vLLM's prepared FP8 weights and scales in the right
+    layout: the output matches fp32 math of the same quantized layer."""
     backend, run, layer_inputs = _make_moe()
     assert backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
     topk_weights, topk_ids = _skewed_routing(MAX_TOKENS, seed=2)

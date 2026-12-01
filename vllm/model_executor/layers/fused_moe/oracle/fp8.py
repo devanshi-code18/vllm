@@ -64,7 +64,6 @@ class Fp8MoeBackend(Enum):
     FLASHINFER_TRTLLM = "FLASHINFER_TRTLLM"
     FLASHINFER_CUTLASS = "FLASHINFER_CUTLASS"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
-    # FlashInfer's batch-invariant per-tensor class: VLLM_BATCH_INVARIANT=1 only.
     FLASHINFER_BATCH_INVARIANT = "FLASHINFER_BATCH_INVARIANT"
     DEEPGEMM = "DEEPGEMM"
     BATCHED_DEEPGEMM = "BATCHED_DEEPGEMM"
@@ -123,8 +122,6 @@ def _get_priority_backends(
         Fp8MoeBackend.HPC,
     ]
     _AVAILABLE_BACKENDS = prioritize_humming(_AVAILABLE_BACKENDS)
-    if envs.VLLM_BATCH_INVARIANT:
-        _AVAILABLE_BACKENDS.insert(0, Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT)
 
     def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> None:
         backends.insert(0, backends.pop(backends.index(backend)))
@@ -321,6 +318,7 @@ def _resolve_fp8_backend(
         "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": Fp8MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_moe_ep_cutedsl": Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        "flashinfer_batch_invariant": Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT,
         "marlin": Fp8MoeBackend.MARLIN,
         "humming": Fp8MoeBackend.HUMMING,
         "aiter": Fp8MoeBackend.AITER,
@@ -627,10 +625,11 @@ def convert_to_fp8_moe_kernel_format(
     *,
     experts_cls: type[mk.FusedMoEExperts] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if fp8_backend == Fp8MoeBackend.OOT:
+    if fp8_backend in (Fp8MoeBackend.OOT, Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT):
         if experts_cls is None:
             raise ValueError(
-                "OOT FP8 weight conversion requires the selected experts class."
+                f"{fp8_backend.value} FP8 weight conversion requires the selected "
+                "experts class."
             )
         return experts_cls.convert_fp8_weights(
             layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
@@ -652,12 +651,6 @@ def convert_to_fp8_moe_kernel_format(
 
         assert block_quant
         w13, w13_scale = sm90_fp8_block_moe_ep_weights(w13, w13_scale)
-    elif fp8_backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT:
-        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
-            interleave_w13_for_flashinfer_batch_invariant,
-        )
-
-        w13 = interleave_w13_for_flashinfer_batch_invariant(w13)
     elif fp8_backend == Fp8MoeBackend.AITER:
         w13, w2 = rocm_aiter_ops.shuffle_weights(w13, w2)
         w13.is_shuffled = True
