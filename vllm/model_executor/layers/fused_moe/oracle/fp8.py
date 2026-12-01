@@ -64,6 +64,8 @@ class Fp8MoeBackend(Enum):
     FLASHINFER_TRTLLM = "FLASHINFER_TRTLLM"
     FLASHINFER_CUTLASS = "FLASHINFER_CUTLASS"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    # FlashInfer's batch-invariant per-tensor class: VLLM_BATCH_INVARIANT=1 only.
+    FLASHINFER_BATCH_INVARIANT = "FLASHINFER_BATCH_INVARIANT"
     DEEPGEMM = "DEEPGEMM"
     BATCHED_DEEPGEMM = "BATCHED_DEEPGEMM"
     MARLIN = "MARLIN"
@@ -121,6 +123,8 @@ def _get_priority_backends(
         Fp8MoeBackend.HPC,
     ]
     _AVAILABLE_BACKENDS = prioritize_humming(_AVAILABLE_BACKENDS)
+    if envs.VLLM_BATCH_INVARIANT:
+        _AVAILABLE_BACKENDS.insert(0, Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT)
 
     def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> None:
         backends.insert(0, backends.pop(backends.index(backend)))
@@ -187,6 +191,13 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferMoeEpExperts]
+
+    elif backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantFp8Experts,
+        )
+
+        return [FlashInferBatchInvariantFp8Experts]
 
     elif backend == Fp8MoeBackend.DEEPGEMM:
         from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
@@ -641,6 +652,12 @@ def convert_to_fp8_moe_kernel_format(
 
         assert block_quant
         w13, w13_scale = sm90_fp8_block_moe_ep_weights(w13, w13_scale)
+    elif fp8_backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            interleave_w13_for_flashinfer_batch_invariant,
+        )
+
+        w13 = interleave_w13_for_flashinfer_batch_invariant(w13)
     elif fp8_backend == Fp8MoeBackend.AITER:
         w13, w2 = rocm_aiter_ops.shuffle_weights(w13, w2)
         w13.is_shuffled = True

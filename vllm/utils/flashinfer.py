@@ -734,6 +734,23 @@ def has_flashinfer_trtllm_fused_moe() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_fp8_moe() -> bool:
+    """Return `True` if FlashInfer's batch-invariant FP8 per-tensor MoE
+    (`BatchInvariantFp8PerTensorConfig`, FlashInfer >= 0.7.6) can run here:
+    SM100 / SM103 / SM107."""
+    capability = current_platform.get_device_capability()
+    if not (
+        has_flashinfer_moe()
+        and current_platform.is_cuda()
+        and capability is not None
+        and capability.to_int() in (100, 103, 107)
+    ):
+        return False
+    mod = _get_submodule("flashinfer.fused_moe")
+    return mod is not None and hasattr(mod, "BatchInvariantFp8PerTensorConfig")
+
+
+@functools.cache
 def has_flashinfer_cutlass_fused_moe() -> bool:
     """Return `True` if FlashInfer CUTLASS fused MoE is available."""
     if not has_flashinfer_moe():
