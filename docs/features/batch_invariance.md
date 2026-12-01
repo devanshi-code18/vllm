@@ -163,6 +163,16 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+On Blackwell (SM100 / SM103) with a FlashInfer release that captures its
+batch-invariant decode wrapper in CUDA graphs (newer than 0.7.6), decoder
+attention runs on FlashInfer's batch-invariant attention class
+(`batch_invariant=True` on the FlashInfer wrappers) for bf16 models with head
+size 64, 128 or 256. A token gets the same bits in prefill and decode, so
+chunked prefill and prefix caching stay on. Sliding-window attention,
+attention sinks, logits soft-capping, quantized KV caches, non-causal attention
+and DCP are not served by that path; those models, and older FlashInfer
+releases, select `FLASH_ATTN` or `TRITON_ATTN` instead.
+
 !!! warning
     Batch invariance under tensor parallelism is not yet supported for all-reduces whose size isn't a multiple of 16 bytes, for example a hidden size that isn't a multiple of 8 in fp16/bf16. Such tensors can switch between NCCL and custom all-reduce depending on batch size. All validated models meet this requirement.
 

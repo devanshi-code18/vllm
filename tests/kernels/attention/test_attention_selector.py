@@ -867,3 +867,48 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@pytest.mark.parametrize(
+    ("head_size", "kv_cache_dtype", "has_sliding_window", "reason"),
+    [
+        (128, "auto", False, None),
+        (64, "auto", False, None),
+        (80, "auto", False, "head_size 64, 128 or 256"),
+        (128, "fp8", False, "bf16 q, KV cache and output"),
+        (128, "auto", True, "sliding window not supported"),
+    ],
+)
+def test_flashinfer_batch_invariant_configs(
+    monkeypatch, head_size, kv_cache_dtype, has_sliding_window, reason
+):
+    """Under batch invariance FLASHINFER runs FlashInfer's batch-invariant class
+    and refuses what it does not cover, so selection falls through."""
+    from vllm import envs
+    from vllm.utils.flashinfer import has_flashinfer_batch_invariant_attention
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    if not has_flashinfer_batch_invariant_attention():
+        pytest.skip("needs FlashInfer's batch-invariant attention (SM100 / SM103)")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert FlashInferBackend.supports_batch_invariance()
+    with set_current_vllm_config(VllmConfig()):
+        reasons = FlashInferBackend.validate_configuration(
+            head_size=head_size,
+            dtype=torch.bfloat16,
+            kv_cache_dtype=kv_cache_dtype,
+            block_size=16,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            use_per_head_quant_scales=False,
+            device_capability=current_platform.get_device_capability(),
+            attn_type=AttentionType.DECODER,
+            has_sliding_window=has_sliding_window,
+            use_batch_invariant=True,
+        )
+    if reason is None:
+        assert reasons == []
+    else:
+        assert any(reason in r for r in reasons), reasons

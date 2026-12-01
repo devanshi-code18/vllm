@@ -22,6 +22,7 @@ from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_attention
 
 
 @skip_unsupported
@@ -716,7 +717,11 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 @skip_if_not_cuda_alike
 @pytest.mark.parametrize(
-    "backend", ["TRITON_ATTN"] if current_platform.is_rocm() else ["FLASH_ATTN"]
+    "backend",
+    ["TRITON_ATTN"]
+    if current_platform.is_rocm()
+    else ["FLASH_ATTN"]
+    + (["FLASHINFER"] if has_flashinfer_batch_invariant_attention() else []),
 )
 def test_decode_logprobs_match_prefill_logprobs(
     backend,

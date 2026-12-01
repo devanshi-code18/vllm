@@ -14,6 +14,7 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_attention
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 
@@ -27,9 +28,9 @@ DEVICE_BACKENDS: dict[str, DeviceConfig] = {
     "cuda": DeviceConfig(
         available=current_platform.is_cuda()
         and current_platform.has_device_capability(80),
-        # FlashInfer backend temporarily disabled due to invariant CTA sizes.
-        # See FlashInfer issue #2424
-        backends=["FLASH_ATTN", "TRITON_ATTN", "FLEX_ATTENTION"],
+        # FlashInfer runs its batch-invariant attention class on Blackwell only.
+        backends=["FLASH_ATTN", "TRITON_ATTN", "FLEX_ATTENTION"]
+        + (["FLASHINFER"] if has_flashinfer_batch_invariant_attention() else []),
     ),
     "xpu": DeviceConfig(
         available=current_platform.is_xpu() and HAS_TRITON,

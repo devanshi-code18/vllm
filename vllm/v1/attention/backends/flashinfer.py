@@ -3,6 +3,7 @@
 """Attention layer with FlashInfer."""
 
 import inspect
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
@@ -53,6 +54,7 @@ from vllm.utils.flashinfer import (
     can_use_trtllm_attention,
     flashinfer_xqa_batch_decode_with_kv_cache,
     force_use_trtllm_attention,
+    has_flashinfer_batch_invariant_attention,
     pin_host_range_buf,
     supports_trtllm_attention,
     use_trtllm_attention,
@@ -663,6 +665,32 @@ def _kernel_block_sizes(
     return [16, 32, 64, 128, 256, 512, 1024]
 
 
+def _batch_invariant_unsupported_reason(
+    head_size: int,
+    dtype: torch.dtype,
+    kv_cache_dtype: CacheDType | None,
+    use_mm_prefix: bool,
+) -> str | None:
+    """What FlashInfer's batch-invariant attention class does not cover, so the
+    selector picks another batch-invariant backend instead."""
+    if head_size not in (64, 128, 256):
+        return "batch-invariant FlashInfer attention needs head_size 64, 128 or 256"
+    if dtype != torch.bfloat16 or kv_cache_dtype not in (None, "auto", "bfloat16"):
+        return "batch-invariant FlashInfer attention needs bf16 q, KV cache and output"
+    if use_mm_prefix:
+        return "batch-invariant FlashInfer attention has no mm_prefix ranges"
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and vllm_config.model_config is not None
+        and getattr(
+            vllm_config.model_config.hf_text_config, "attn_logit_softcapping", None
+        )
+    ):
+        return "batch-invariant FlashInfer attention has no logits soft cap"
+    return None
+
+
 class FlashInferBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
 
@@ -739,7 +767,19 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def supports_non_causal(cls) -> bool:
-        return True
+        # The wrappers run the causal batch-invariant class only.
+        return not envs.VLLM_BATCH_INVARIANT
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # FlashInfer's batch-invariant class: a token's bits depend on its KV
+        # position, head and window alone, and prefill == decode.
+        return has_flashinfer_batch_invariant_attention()
+
+    @classmethod
+    def supports_dcp(cls) -> bool:
+        # The DCP wrappers do not run the batch-invariant class.
+        return not envs.VLLM_BATCH_INVARIANT and super().supports_dcp()
 
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
@@ -759,7 +799,10 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def supports_sliding_window(cls) -> bool:
-        return True
+        # The batch-invariant paged prefill multiplies the masked keys of the
+        # chunk holding the window start by zero, so a NaN in a null or freed
+        # block before the window reaches the output.
+        return not envs.VLLM_BATCH_INVARIANT
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
@@ -824,6 +867,10 @@ class FlashInferBackend(AttentionBackend):
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"
             if has_sink:
                 return "mm_prefix is not supported with sinks"
+        if envs.VLLM_BATCH_INVARIANT:
+            return _batch_invariant_unsupported_reason(
+                head_size, dtype, kv_cache_dtype, use_mm_prefix
+            )
         return None
 
     @classmethod
@@ -1240,6 +1287,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.sm_scale = self.global_hyperparameters.sm_scale
         self.window_left = self.global_hyperparameters.window_left
         self.logits_soft_cap = self.global_hyperparameters.logits_soft_cap
+        if envs.VLLM_BATCH_INVARIANT and self.logits_soft_cap:
+            raise ValueError(
+                "FlashInfer's batch-invariant attention has no logits soft cap; "
+                "select FLASH_ATTN or TRITON_ATTN instead."
+            )
         # The DCP prefill context pass runs on trtllm-gen when available, with
         # an unquantized KV cache and no sliding window or soft-capping.
         self.use_trtllm_dcp_prefill = (
@@ -1496,6 +1548,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self._workspace_buffer = workspace_buffer
 
     @staticmethod
+    def _plan_sync_allowed():
+        # FlashInfer's batch-invariant plan() reads the page indices back to
+        # bounds-check them; the regular plans do not sync.
+        return gpu_sync_allowed() if envs.VLLM_BATCH_INVARIANT else nullcontext()
+
+    @staticmethod
     def _uses_trtllm_gen_varlen_decode(
         vllm_config: VllmConfig,
         decode_kernel: FlashInferDecodeKernel | None,
@@ -1662,6 +1720,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         self._get_workspace_buffer(),
                         get_flashinfer_layout_string(self.kv_cache_layout),
                         backend=backend,
+                        batch_invariant=envs.VLLM_BATCH_INVARIANT,
                     )
         assert self._prefill_wrapper is not None
         return self._prefill_wrapper
@@ -1726,6 +1785,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # gpus.
                 use_tensor_cores=True,
                 backend=backend,
+                batch_invariant=envs.VLLM_BATCH_INVARIANT,
             )
 
             # save the decode wrapper
@@ -2170,26 +2230,27 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     o_dtype = (
                         FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
                     )
-                    prefill_wrapper.plan(
-                        qo_indptr=qo_indptr_prefill_cpu,
-                        paged_kv_indptr=paged_kv_indptr_prefill_cpu,
-                        paged_kv_indices=paged_kv_indices,
-                        paged_kv_last_page_len=paged_kv_last_page_len_prefill_cpu,
-                        seq_lens=kv_lens_prefill_cpu,
-                        num_qo_heads=self.num_qo_heads,
-                        num_kv_heads=self.num_kv_heads,
-                        head_dim_qk=self.head_dim,
-                        page_size=self.page_size,
-                        causal=attn_metadata.causal,
-                        sm_scale=self.sm_scale,
-                        window_left=self.window_left,
-                        logits_soft_cap=self.logits_soft_cap,
-                        q_data_type=self.q_data_type_prefill,
-                        kv_data_type=self.kv_cache_dtype,
-                        o_data_type=o_dtype,
-                        fixed_split_size=self.prefill_fixed_split_size,
-                        disable_split_kv=self.disable_split_kv,
-                    )
+                    with self._plan_sync_allowed():
+                        prefill_wrapper.plan(
+                            qo_indptr=qo_indptr_prefill_cpu,
+                            paged_kv_indptr=paged_kv_indptr_prefill_cpu,
+                            paged_kv_indices=paged_kv_indices,
+                            paged_kv_last_page_len=paged_kv_last_page_len_prefill_cpu,
+                            seq_lens=kv_lens_prefill_cpu,
+                            num_qo_heads=self.num_qo_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim_qk=self.head_dim,
+                            page_size=self.page_size,
+                            causal=attn_metadata.causal,
+                            sm_scale=self.sm_scale,
+                            window_left=self.window_left,
+                            logits_soft_cap=self.logits_soft_cap,
+                            q_data_type=self.q_data_type_prefill,
+                            kv_data_type=self.kv_cache_dtype,
+                            o_data_type=o_dtype,
+                            fixed_split_size=self.prefill_fixed_split_size,
+                            disable_split_kv=self.disable_split_kv,
+                        )
                 attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
 
             if use_mm_prefix:
@@ -2321,28 +2382,29 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 )
                 if PIN_MEMORY:
                     kv_lens_decode_cpu = kv_lens_decode_cpu.pin_memory()
-                fast_plan_decode(
-                    decode_wrapper,
-                    indptr_cpu=paged_kv_indptr_cpu,
-                    indices=paged_kv_indices,
-                    last_page_len_cpu=paged_kv_last_page_len_cpu,
-                    seq_lens_cpu=kv_lens_decode_cpu,
-                    num_qo_heads=self.num_qo_heads * self.dcp_world_size,
-                    num_kv_heads=self.num_kv_heads,
-                    head_dim=self.head_dim,
-                    page_size=self.page_size,
-                    # Disable flashinfer's pos encoding and use vllm's rope.
-                    pos_encoding_mode="NONE",
-                    sm_scale=self.sm_scale,
-                    window_left=self.window_left,
-                    logits_soft_cap=self.logits_soft_cap,
-                    q_data_type=self.q_data_type_decode,
-                    kv_data_type=self.kv_cache_dtype,
-                    o_data_type=o_dtype,
-                    fixed_split_size=self.decode_fixed_split_size,
-                    disable_split_kv=self.disable_split_kv,
-                    q_len_per_req=q_len_per_req,
-                )
+                with self._plan_sync_allowed():
+                    fast_plan_decode(
+                        decode_wrapper,
+                        indptr_cpu=paged_kv_indptr_cpu,
+                        indices=paged_kv_indices,
+                        last_page_len_cpu=paged_kv_last_page_len_cpu,
+                        seq_lens_cpu=kv_lens_decode_cpu,
+                        num_qo_heads=self.num_qo_heads * self.dcp_world_size,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        page_size=self.page_size,
+                        # Disable flashinfer's pos encoding and use vllm's rope.
+                        pos_encoding_mode="NONE",
+                        sm_scale=self.sm_scale,
+                        window_left=self.window_left,
+                        logits_soft_cap=self.logits_soft_cap,
+                        q_data_type=self.q_data_type_decode,
+                        kv_data_type=self.kv_cache_dtype,
+                        o_data_type=o_dtype,
+                        fixed_split_size=self.decode_fixed_split_size,
+                        disable_split_kv=self.disable_split_kv,
+                        q_len_per_req=q_len_per_req,
+                    )
                 attn_metadata.decode = FIDecode(wrapper=decode_wrapper)
         if needs_paged_kv_indices:
             self._plan_copied.record()
