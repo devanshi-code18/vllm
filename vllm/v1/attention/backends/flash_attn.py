@@ -1201,6 +1201,24 @@ class FlashAttentionImpl(AttentionImpl):
             "Using FlashAttention version %s",
             self.vllm_flash_attn_version,
         )
+        # Global batch invariance never runs FA4. With `--reproducible
+        # per-request`, invariant steps run FA2 on the same KV cache and
+        # default steps keep FA4, unless the layer needs what FA2 lacks.
+        self.batch_invariant_fa_version = self.vllm_flash_attn_version
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        if (
+            self.vllm_flash_attn_version == 4
+            and vllm_config is not None
+            and model_config is not None
+            and vllm_config.scheduler_config.reproducible == "per-request"
+            and is_fa_version_supported(2)
+            and sinks is None
+            and not is_quantized_kv_cache(self.kv_cache_dtype)
+            and not model_config.is_mm_prefix_lm
+            and model_config.rswa_window is None
+            and not model_config.is_diffusion
+        ):
+            self.batch_invariant_fa_version = 2
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1420,14 +1438,28 @@ class FlashAttentionImpl(AttentionImpl):
                 list(window) if window is not None else None
             )
 
+            fa_version = (
+                self.batch_invariant_fa_version
+                if is_batch_invariant()
+                else self.vllm_flash_attn_version
+            )
             mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
+            if fa_version != self.vllm_flash_attn_version and (
+                mm_prefix_query_ranges is not None
+                or attn_metadata.rswa_prefix_lens is not None
+                or is_dynamic_causal
+            ):
+                raise NotImplementedError(
+                    "Batch-invariant steps run FA2, which lacks the FA4 masks "
+                    "this layer needs."
+                )
             mm_mask_mod = None
             mm_aux = None
             if (
                 mm_prefix_query_ranges is not None
                 and not is_dynamic_causal
                 and causal is True
-                and self.vllm_flash_attn_version == 4
+                and fa_version == 4
             ):
                 # Triton convention: 1 + window_size[0]. Global layers store
                 # (-1, -1) → sw stays None.
@@ -1506,7 +1538,7 @@ class FlashAttentionImpl(AttentionImpl):
                 block_table=block_table,
                 softcap=self.logits_soft_cap,
                 scheduler_metadata=scheduler_metadata,
-                fa_version=self.vllm_flash_attn_version,
+                fa_version=fa_version,
                 q_descale=q_descale,
                 k_descale=k_descale,
                 v_descale=v_descale,
