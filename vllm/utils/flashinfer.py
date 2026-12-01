@@ -185,6 +185,17 @@ def has_flashinfer_batch_invariant_gemm() -> bool:
     return version is not None and Version(version) >= Version("0.7.4")
 
 
+@functools.cache
+def has_flashinfer_batch_invariant_fp8_blockscale_gemm() -> bool:
+    """Return whether FlashInfer's batch-invariant block-scale FP8 GEMM
+    (`gemm_fp8_nt_groupwise(..., batch_invariant=True)`, FlashInfer >= 0.7.5)
+    can run on this device: CUDA on SM100, SM103 or SM107."""
+    if not has_flashinfer_batch_invariant_gemm():
+        return False
+    version = _installed_version("flashinfer-python")
+    return version is not None and Version(version) >= Version("0.7.5")
+
+
 def use_flashinfer_batch_invariant_gemm() -> bool:
     """Return whether VLLM_BATCH_INVARIANT=1 runs the unquantized bf16 linear
     layers and LM head on FlashInfer's batch-invariant GEMM, per

@@ -7,7 +7,9 @@ from typing import ClassVar
 import torch
 
 import vllm.envs as envs
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _upcast_e8m0_to_fp32,
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -15,11 +17,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_fp8_blockscale_gemm,
     flashinfer_scaled_fp8_mm,
     has_flashinfer,
+    has_flashinfer_batch_invariant_fp8_blockscale_gemm,
     is_flashinfer_fp8_blockscale_gemm_supported,
     should_use_flashinfer_for_blockscale_fp8_gemm,
 )
@@ -195,6 +199,108 @@ class FlashInferFp8DeepGEMMDynamicBlockScaledKernel(
         return _dynamic_flashinfer_deepgemm_blockscale_gemm_op(
             A, B, Bs, group_size, use_deep_gemm_e8m0
         )
+
+
+class FlashInferBatchInvariantFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    """Block-scaled FP8 GEMM via FlashInfer's batch-invariant class
+    (`gemm_fp8_nt_groupwise(..., batch_invariant=True)`, FlashInfer >= 0.7.5,
+    SM100 / SM103 / SM107), selected under VLLM_BATCH_INVARIANT=1. It reads the
+    checkpoint's block scales as fp32; the weights are not requantized."""
+
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        # Column-major activation scales: their transpose is the MN layout the
+        # class reads without a copy.
+        self.quant_fp8 = QuantFP8(
+            static=False,
+            group_shape=config.activation_quant_key.scale.group_shape,
+            use_ue8m0=False,
+            column_major_scales=True,
+        )
+
+    @classmethod
+    def is_supported(cls, compute_capability=None):
+        if not has_flashinfer_batch_invariant_fp8_blockscale_gemm():
+            return False, "FlashInfer >= 0.7.5 on SM100 / SM103 / SM107 required"
+        return True, None
+
+    @classmethod
+    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+        can_implement_base, reason = super().can_implement(config)
+        if not can_implement_base:
+            return can_implement_base, reason
+        if config.activation_quant_key.scale.group_shape != GroupShape(1, 128):
+            return False, "Supports only dynamic 1x128 activation groups."
+        if config.weight_quant_key.scale.group_shape != GroupShape(128, 128):
+            return False, "Supports only 128x128 weight blocks."
+        if config.out_dtype not in (torch.bfloat16, torch.float16):
+            return False, "Supports only bf16 or fp16 output."
+        n, k = config.weight_shape
+        if n % 8 or k % 128:
+            return False, "Needs N a multiple of 8 and K a multiple of 128."
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        super().process_weights_after_loading(layer)
+        params = self._get_layer_params(layer)
+        scale = params.block_scale
+        if scale.dtype == torch.float8_e8m0fnu:
+            scale = _upcast_e8m0_to_fp32(scale)
+        # (N / 128, K / 128) stored column-major: the transpose is MN-major.
+        replace_parameter(
+            layer, params.block_scale_attr, scale.float().t().contiguous().t()
+        )
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.flashinfer_fp8_blockscale_gemm_batch_invariant(
+            A, B, As.t(), Bs.t(), self.config.out_dtype
+        )
+
+
+def _flashinfer_fp8_blockscale_gemm_batch_invariant_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+
+    return gemm_fp8_nt_groupwise(
+        a,
+        b,
+        a_scale,
+        b_scale,
+        scale_major_mode="MN",
+        out_dtype=out_dtype,
+        backend="auto",
+        batch_invariant=True,
+    )
+
+
+def _flashinfer_fp8_blockscale_gemm_batch_invariant_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[0]), dtype=out_dtype)
+
+
+# Opaque to Dynamo: the class picks its configuration from the row count at
+# run time, inside the op.
+direct_register_custom_op(
+    "flashinfer_fp8_blockscale_gemm_batch_invariant",
+    _flashinfer_fp8_blockscale_gemm_batch_invariant_impl,
+    fake_impl=_flashinfer_fp8_blockscale_gemm_batch_invariant_fake,
+)
 
 
 def _flashinfer_fp8_blockscale_gemm_impl(

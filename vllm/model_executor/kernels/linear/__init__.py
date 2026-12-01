@@ -224,6 +224,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
     DeepGemmFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
+    FlashInferBatchInvariantFp8BlockScaledMMKernel,
     FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
     FlashInferFP8ScaledMMLinearKernel,
 )
@@ -273,6 +274,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.utils.flashinfer import use_flashinfer_batch_invariant_gemm
 
 logger = init_logger(__name__)
 
@@ -876,6 +878,20 @@ def init_fp8_linear_kernel(
                 scaled_mm_linear_kernel_config,
                 "fp8_block_w8a8",
             )
+        elif (
+            envs.VLLM_BATCH_INVARIANT
+            and use_flashinfer_batch_invariant_gemm()
+            and FlashInferBatchInvariantFp8BlockScaledMMKernel.is_supported()[0]
+            and (
+                # It computes the CUTLASS kernel's bits, faster. DeepGEMM rounds
+                # the scales to UE8M0 (other bits), so "auto" keeps DeepGEMM.
+                envs.VLLM_BATCH_INVARIANT_GEMM_BACKEND == "flashinfer"
+                or not is_supported_and_can_implement_kernel(
+                    DeepGemmFp8BlockScaledMMKernel, scaled_mm_linear_kernel_config, None
+                )[0]
+            )
+        ):
+            force_kernel = FlashInferBatchInvariantFp8BlockScaledMMKernel  # type: ignore[assignment]
 
         kernel_type = choose_scaled_mm_linear_kernel(
             config=scaled_mm_linear_kernel_config,
@@ -1572,6 +1588,7 @@ __all__ = [
     "_KernelT",
     "DeepGemmFp8BlockScaledMMKernel",
     "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
+    "FlashInferBatchInvariantFp8BlockScaledMMKernel",
     "B12xFp8BlockScaledMMKernel",
     "B12xTensorFP8ScaledMMLinearKernel",
 ]

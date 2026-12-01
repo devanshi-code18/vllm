@@ -164,6 +164,12 @@ When batch invariance is enabled, vLLM:
    the same bits as the Triton kernel, compiles its kernels for the CUDA graph sizes during warmup and logs a fingerprint per
    weight shape. Set `VLLM_BATCH_INVARIANT_GEMM_BACKEND=triton` to keep the Triton kernel, or `flashinfer` to fail at startup
    when FlashInfer's GEMM is unavailable.
+8. On SM100, SM103 and SM107 with FlashInfer >= 0.7.5, runs the block-scaled FP8 linear layers (128x128 weight blocks,
+   1x128 activation groups) that would run the CUTLASS block-FP8 kernel on FlashInfer's batch-invariant block-scale GEMM
+   (`gemm_fp8_nt_groupwise(..., batch_invariant=True)`), which computes the same bits faster. Layers on DeepGEMM stay
+   there: DeepGEMM rounds the block scales to UE8M0 on Blackwell, so its bits differ. Set
+   `VLLM_BATCH_INVARIANT_GEMM_BACKEND=flashinfer` to run every block-scaled FP8 layer on FlashInfer's class (fp32 block
+   scales), or `triton` to keep the previous selection.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

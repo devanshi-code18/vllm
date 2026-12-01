@@ -650,11 +650,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable batch-invariant mode: deterministic results regardless of
     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
-    # GEMM for the unquantized bf16 linear layers and LM head under
-    # VLLM_BATCH_INVARIANT=1. "auto": FlashInfer's batch-invariant GEMM
-    # (FlashInfer >= 0.7.4) on SM100 / SM103 / SM107, else the Triton
-    # persistent matmul; "flashinfer": require FlashInfer's; "triton": always
-    # the Triton kernel.
+    # GEMM for the unquantized bf16 linear layers, the LM head and the
+    # block-scaled FP8 linear layers under VLLM_BATCH_INVARIANT=1. "auto":
+    # FlashInfer's batch-invariant GEMMs on SM100 / SM103 / SM107 (FlashInfer
+    # >= 0.7.4; >= 0.7.5 for block FP8) in place of the Triton persistent
+    # matmul and the CUTLASS block-FP8 kernel, never of DeepGEMM; "flashinfer":
+    # require FlashInfer's bf16 GEMM and replace DeepGEMM too; "triton": never
+    # FlashInfer's.
     "VLLM_BATCH_INVARIANT_GEMM_BACKEND": env_with_choices(
         "VLLM_BATCH_INVARIANT_GEMM_BACKEND", "auto", ["auto", "flashinfer", "triton"]
     ),

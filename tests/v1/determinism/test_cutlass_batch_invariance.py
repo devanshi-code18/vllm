@@ -40,7 +40,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTokenSym,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
 pytest.importorskip("torch.cuda")
 
@@ -262,6 +263,77 @@ def test_block_fp8_batch_invariant_across_tuned_block_size_k(monkeypatch):
     assert torch.equal(run(256), run(512))
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     assert not torch.equal(run(256), run(512))
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_device_capability_family(100) and has_flashinfer()),
+    reason="needs FlashInfer on SM100 / SM103 / SM107",
+)
+@pytest.mark.parametrize("n,k", [(6144, 4096), (4096, 12288), (32768, 1024)])
+@torch.inference_mode()
+def test_block_fp8_linear_computes_flashinfer_batch_invariant_class(
+    default_vllm_config, dist_init, monkeypatch, n: int, k: int
+):
+    """With VLLM_BATCH_INVARIANT_GEMM_BACKEND=flashinfer, a block-scaled FP8
+    linear computes the bits of FlashInfer's batch-invariant class on the
+    checkpoint's fp32 block scales, so a row's bits do not depend on the rows
+    around it and a trainer can reproduce them."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT_GEMM_BACKEND", "flashinfer")
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+
+    from vllm.config.model import ModelConfig
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.model_executor.layers.quantization.fp8 import (
+        Fp8Config,
+        Fp8LinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+
+    default_vllm_config.model_config = ModelConfig()
+    set_random_seed(0)
+    with set_default_torch_dtype(torch.bfloat16):
+        layer = ColumnParallelLinear(
+            input_size=k,
+            output_size=n,
+            bias=False,
+            quant_config=Fp8Config(
+                is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+            ),
+            prefix="model.layers.0.mlp.down_proj",
+            disable_tp=True,
+        )
+    weight = (torch.randn(n, k) / 4).to(current_platform.fp8_dtype())
+    scale = torch.rand(n // 128, k // 128) / 64 + 1e-3
+    layer.weight.data.copy_(weight)
+    layer.weight_scale_inv.data.copy_(scale)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    x = torch.randn(512, k, dtype=torch.bfloat16)
+    out = layer.quant_method.apply(layer, x)
+    xq, xs = QuantFP8(False, GroupShape(1, 128), use_ue8m0=False)(x)
+    ref = gemm_fp8_nt_groupwise(
+        xq,
+        weight,
+        xs,
+        scale,
+        scale_major_mode="K",
+        out_dtype=torch.bfloat16,
+        backend="auto",
+        batch_invariant=True,
+    )
+    assert torch.equal(out, ref)
+    for m, start in ((1, 0), (7, 200), (64, 37), (65, 300), (255, 257)):
+        rows = layer.quant_method.apply(layer, x[start : start + m])
+        assert torch.equal(rows, out[start : start + m]), f"M={m}"
+
+    from vllm.model_executor.kernels.linear import (
+        FlashInferBatchInvariantFp8BlockScaledMMKernel,
+    )
+
+    method = layer.quant_method
+    assert isinstance(method, Fp8LinearMethod)
+    assert isinstance(method.fp8_linear, FlashInferBatchInvariantFp8BlockScaledMMKernel)
 
 
 @_NVFP4_REQUIRES_SM100
