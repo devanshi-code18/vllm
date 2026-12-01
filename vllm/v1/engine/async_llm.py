@@ -677,6 +677,13 @@ class AsyncLLM(EngineClient):
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
+                        if sp.reproducible != sampling_params.reproducible:
+                            # The prefix-cache namespace is fixed by the first
+                            # chunk (Scheduler.add_request).
+                            raise VLLMValidationError(
+                                "reproducible must not change mid-session.",
+                                parameter="reproducible",
+                            )
                     else:
                         sp = sampling_params
                     # TODO(nick): Avoid re-validating reused sampling parameters

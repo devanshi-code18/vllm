@@ -3234,6 +3234,12 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if self.per_request_reproducible and self._is_reproducible(request):
+                # KV from default steps holds other bits: key the request's
+                # blocks apart from it.
+                request.batch_invariant_kv = True
+                request.block_hashes.clear()
+                request.update_block_hashes()
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:

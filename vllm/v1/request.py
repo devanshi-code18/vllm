@@ -195,6 +195,9 @@ class Request:
         self.spec_token_ids: list[int] = []
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
+        # `--reproducible per-request`: the request shares prefix-cache blocks
+        # only with other reproducible requests; part of the first block's hash.
+        self.batch_invariant_kv = False
 
         # Multi-modal related
         self.mm_features = mm_features or []

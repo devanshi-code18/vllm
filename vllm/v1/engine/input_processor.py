@@ -598,9 +598,7 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=_reproducible_cache_salt(
-                decoder_input.get("cache_salt"), sampling_params
-            ),
+            cache_salt=decoder_input.get("cache_salt"),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,
@@ -744,21 +742,3 @@ class InputProcessor:
             self._validate_model_input(encoder_input, prompt_type="encoder")
 
         self._validate_model_input(decoder_input, prompt_type="decoder")
-
-
-def _reproducible_cache_salt(
-    cache_salt: str | None, sampling_params: SamplingParams | None
-) -> str | None:
-    """Keep reproducible requests off prefix blocks written by default steps.
-
-    A block computed with the default kernels holds different bits than the
-    batch-invariant kernels would write, so reproducible requests share prefix
-    blocks only among themselves.
-    """
-    if (
-        sampling_params is None
-        or not sampling_params.reproducible
-        or envs.VLLM_BATCH_INVARIANT
-    ):
-        return cache_salt
-    return f"{cache_salt or ''}\x00reproducible"
