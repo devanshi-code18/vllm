@@ -126,7 +126,7 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
-    def convert_fp8_weights(
+    def prepare_fp8_weights(
         layer: torch.nn.Module,
         w13: torch.Tensor,
         w2: torch.Tensor,

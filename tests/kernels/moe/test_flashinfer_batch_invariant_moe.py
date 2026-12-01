@@ -99,15 +99,7 @@ def _make_moe():
     # The kernel's layout (FlashInfer interleaves the w13 rows); the reference
     # reads the checkpoint layout.
     w13_k, w2_k, w13_scale_k, w2_scale_k = convert_to_fp8_moe_kernel_format(
-        backend,
-        layer,
-        w13,
-        w2,
-        w13_scale,
-        w2_scale,
-        a1_scale,
-        a2_scale,
-        experts_cls=experts_cls,
+        experts_cls, layer, w13, w2, w13_scale, w2_scale, a1_scale, a2_scale
     )
     layer.w13_weight = torch.nn.Parameter(w13_k, requires_grad=False)
     layer.w2_weight = torch.nn.Parameter(w2_k, requires_grad=False)
