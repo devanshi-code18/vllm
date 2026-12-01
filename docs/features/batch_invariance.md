@@ -141,8 +141,8 @@ Batch invariance has been tested and verified on the following models:
 - **SmolLM2**: `HuggingFaceTB/SmolLM2-1.7B-Instruct`
 - **Gemma 2**: `google/gemma-2-2b-it`
 - **PLaMo3**: `pfnet/plamo-3-nict-2b-base`
-- **Granite MoE SWA**: `ibm-granite/granite-swash-3b-a600m` (MoE + sliding-window attention; FLASH_ATTN and TRITON_ATTN backends, on Hopper FLASH_ATTN's window layers run on TRITON_ATTN; FLEX_ATTENTION and decode-vs-prefill test excluded due to per-layer SWA KV window differences)
-- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends, on Hopper FLASH_ATTN's window layers run on TRITON_ATTN)
+- **Granite MoE SWA**: `ibm-granite/granite-swash-3b-a600m` (MoE + sliding-window attention; FLASH_ATTN and TRITON_ATTN backends; FLEX_ATTENTION and decode-vs-prefill test excluded due to per-layer SWA KV window differences)
+- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends)
 - **LFM2 (MoE)**: `LiquidAI/LFM2-8B-A1B`
 
 Other models may also work, but these have been explicitly validated. If you encounter issues with a specific model, please report them on the [GitHub issue tracker](https://github.com/vllm-project/vllm/issues/new/choose).
@@ -167,7 +167,7 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 On Hopper, FlashAttention 3's sliding-window prefill rounds a token differently
 depending on where its chunk starts, so a prefix-cache hit or a different
 chunked-prefill split changes the result. In this mode `FLASH_ATTN` therefore
-declines sliding-window layers: automatic selection runs them on `TRITON_ATTN`
+declines sliding-window layers (for example gpt-oss, Gemma 2/3 and Granite SWA): automatic selection runs them on `TRITON_ATTN`
 and keeps full-attention layers on `FLASH_ATTN`, and an explicit `FLASH_ATTN`
 backend for a sliding-window model is rejected at startup. To keep `FLASH_ATTN`
 for the full-attention layers, route the window layers explicitly with
