@@ -75,3 +75,52 @@ def test_reproducible_request_alone_vs_mixed_default_batch(backend: str):
             f"Prompt {i}: logprobs differ alone vs batched; "
             f"max abs diff {(lp1 - lpN).abs().max():.3e}"
         )
+
+
+@skip_unsupported
+@pytest.mark.timeout(900)
+def test_default_cache_salt_cannot_reach_reproducible_blocks():
+    """Reproducible requests hash their prefix blocks under their own key, not
+    a `cache_salt` suffix, so no salt a default request sends (the same salt,
+    or one ending in "\\x00reproducible") makes them read KV written by
+    default steps."""
+    rng = random.Random(0)
+    ids = [rng.randint(1000, 30000) for _ in range(512)]
+    repro = SamplingParams(
+        temperature=0.0, max_tokens=8, logprobs=1, ignore_eos=True, reproducible=True
+    )
+    default = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True)
+    llm = LLM(
+        model="Qwen/Qwen3-1.7B",
+        reproducible="per-request",
+        max_model_len=2048,
+        gpu_memory_utilization=0.4,
+    )
+
+    def run(params: SamplingParams, cache_salt: str | None):
+        prompt = TokensPrompt(prompt_token_ids=ids)
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        (output,) = llm.generate([prompt], params, use_tqdm=False)
+        return output.num_cached_tokens, _extract_step_logprobs(output)
+
+    try:
+        for salt in ("victim", None):
+            assert llm.reset_prefix_cache()
+            _, (cold_lp, cold_tok) = run(repro, salt)
+            assert llm.reset_prefix_cache()
+            for default_salt in (salt, f"{salt or ''}\x00reproducible"):
+                run(default, default_salt)
+            num_cached, after_default = run(repro, salt)
+            assert num_cached == 0, f"salt={salt!r}: hit {num_cached} default tokens"
+            num_cached, warm = run(repro, salt)
+            assert num_cached > 0, f"salt={salt!r}: reproducible blocks not shared"
+            for name, (lp, tok) in [("after default", after_default), ("warm", warm)]:
+                assert tok == cold_tok, f"salt={salt!r}, {name}: tokens differ"
+                assert torch.equal(lp, cold_lp), (
+                    f"salt={salt!r}, {name}: logprobs differ from cold; "
+                    f"max abs diff {(lp - cold_lp).abs().max():.3e}"
+                )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
