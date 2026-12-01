@@ -951,6 +951,248 @@ def test_decode_logprobs_match_prefill_logprobs(
         print(f"{'=' * 80}\n")
 
 
+class _LLMWeightSyncClient:
+    """Adapts `LLM`, whose weight-update methods take request dicts, to the
+    trainer-side `VLLMWeightSyncClient` protocol."""
+
+    def __init__(self, llm: LLM):
+        self.llm = llm
+
+    def init_weight_transfer_engine(self, init_info: dict) -> None:
+        self.llm.init_weight_transfer_engine({"init_info": init_info})
+
+    def start_weight_update(self) -> None:
+        self.llm.start_weight_update()
+
+    def update_weights(self, update_info: dict) -> None:
+        self.llm.update_weights({"update_info": update_info})
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.llm.finish_weight_update(weight_version)
+
+
+@torch.inference_mode()
+def _trainer_logprobs(
+    model: torch.nn.Module,
+    prompts: list[list[int]],
+    completions: list[list[int]],
+) -> list[torch.Tensor]:
+    """Score `completions` the way a trainer would: one packed forward of a
+    transformers Qwen3 model, written with the kernels vLLM runs for Qwen3
+    under VLLM_BATCH_INVARIANT=1 on Hopper."""
+    import torch.nn.functional as F
+
+    from vllm.model_executor.determinism.batch_invariant import (
+        linear_batch_invariant as linear,
+    )
+    from vllm.model_executor.determinism.batch_invariant import (
+        rms_norm_batch_invariant as rms_norm,
+    )
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+    from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+    cfg, body = model.config, model.model
+    hd, eps = cfg.head_dim, cfg.rms_norm_eps
+    heads = [cfg.num_attention_heads, cfg.num_key_value_heads, cfg.num_key_value_heads]
+    lens = [len(p) + len(c) for p, c in zip(prompts, completions)]
+    num_tokens, max_len = sum(lens), max(lens)
+    ids = torch.tensor([t for p, c in zip(prompts, completions) for t in p + c])
+    pos = torch.cat([torch.arange(n) for n in lens]).cuda()
+    cu = torch.tensor([0, *lens]).cumsum(0, dtype=torch.int32).cuda()
+    # Same table as vLLM's RotaryEmbedding: fp32 on the GPU, then bf16.
+    inv_freq = 1.0 / cfg.rope_parameters["rope_theta"] ** (
+        torch.arange(0, hd, 2, dtype=torch.float, device="cuda") / hd
+    )
+    t = torch.arange(cfg.max_position_embeddings, dtype=torch.float, device="cuda")
+    freqs = torch.einsum("i,j -> ij", t, inv_freq)
+    cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(torch.bfloat16)
+
+    h, residual = F.embedding(ids.cuda(), body.embed_tokens.weight), None
+    for layer in body.layers:
+        attn, mlp = layer.self_attn, layer.mlp
+        if residual is None:
+            residual, x = h, rms_norm(h, layer.input_layernorm.weight, eps)
+        else:
+            x, residual = rms_norm(
+                h, layer.input_layernorm.weight, eps, residual=residual
+            )
+        w_qkv = torch.cat([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight])
+        q, k, v = linear(x, w_qkv).view(num_tokens, -1, hd).split(heads, dim=1)
+        q = rms_norm(q, attn.q_norm.weight, eps)
+        k = rms_norm(k, attn.k_norm.weight, eps)
+        torch.ops._C.rotary_embedding(pos, q, k, hd, cos_sin, True)
+        o = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            max_len,
+            cu,
+            max_len,
+            cu_seqlens_k=cu,
+            softmax_scale=hd**-0.5,
+            causal=True,
+            num_splits=1,
+            fa_version=3,
+        )
+        h = linear(o.view(num_tokens, -1), attn.o_proj.weight)
+        x, residual = rms_norm(
+            h, layer.post_attention_layernorm.weight, eps, residual=residual
+        )
+        w_gate_up = torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight])
+        gate_up = linear(x, w_gate_up)
+        act = gate_up.new_empty(num_tokens, gate_up.shape[-1] // 2)
+        torch.ops._C.silu_and_mul(act, gate_up)
+        h = linear(act, mlp.down_proj.weight)
+    x, _ = rms_norm(h, body.norm.weight, eps, residual=residual)
+
+    # Row i predicts token i + 1: score each completion token from the row before.
+    starts = [0, *torch.tensor(lens).cumsum(0).tolist()[:-1]]
+    rows = [
+        r
+        for s, p, n in zip(starts, prompts, lens)
+        for r in range(s + len(p) - 1, s + n - 1)
+    ]
+    logits = linear(x[torch.tensor(rows).cuda()], model.lm_head.weight)
+    sampled = ids.new_tensor([t for c in completions for t in c]).cuda()
+    # vLLM's sampler sums logprobs over the model's bf16 logits.
+    logprobs = compute_token_logprobs(logits, sampled[:, None])[:, 0]
+    return list(logprobs.cpu().split([len(c) for c in completions]))
+
+
+def _logprob_mismatches(
+    step: int,
+    sampler: list[tuple[torch.Tensor, list[int]]],
+    trainer: list[torch.Tensor],
+) -> list[str]:
+    lines = []
+    for i, ((lp_s, tokens), lp_t) in enumerate(zip(sampler, trainer)):
+        differ = (lp_s.view(torch.int32) != lp_t.view(torch.int32)).nonzero()
+        if differ.numel() == 0:
+            continue
+        positions = differ.flatten().tolist()
+        j = positions[0]
+        lines.append(
+            f"step {step}, prompt {i}: {len(positions)}/{len(tokens)} sampled "
+            f"tokens differ at positions {positions}; max |delta| "
+            f"{(lp_s - lp_t).abs().max().item():.3e}; first: token {tokens[j]} "
+            f"sampler {lp_s[j].item()!r} trainer {lp_t[j].item()!r}"
+        )
+    return lines
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="The reference trainer calls FA3, the FLASH_ATTN backend on Hopper",
+)
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("batch_invariant", [True, False], ids=["bi", "bi_off"])
+def test_trainer_logprobs_match_sampler_across_weight_updates(
+    batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """On-policy RL needs p_trainer / p_sampler == 1 for every sampled token.
+
+    A trainer whose forward calls vLLM's batch-invariant kernels must reproduce
+    every sampled token's logprob bit for bit, at every step, including after
+    its weights reach vLLM through the IPC weight-transfer path. With the mode
+    off in vLLM the same check must report a mismatch, so the bitwise assert
+    cannot pass vacuously.
+    """
+    from transformers import AutoModelForCausalLM
+
+    from vllm.config import WeightTransferConfig
+    from vllm.distributed.weight_transfer import (
+        ModuleSource,
+        WeightTransferTrainerFactory,
+    )
+    from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+    model = "Qwen/Qwen3-0.6B"
+    prompts = [
+        "Question: What is the capital of France?\nAnswer:",
+        "Once upon a time in a distant galaxy, there lived",
+        "To implement a binary search tree in Python, first we need to",
+        "Climate change is caused by several factors including",
+    ]
+    # CUDA IPC handles reach the engine process pickled.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # Breakable graphs skip Inductor and keep vLLM's custom kernels, which a
+    # trainer can call; BI enables them itself for shapes in its tuned table.
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    if not batch_invariant:
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    llm = LLM(
+        model=model,
+        attention_config={"backend": "FLASH_ATTN"},
+        weight_transfer_config=WeightTransferConfig(backend="ipc"),
+        max_model_len=1024,
+        gpu_memory_utilization=0.4,
+        seed=0,
+    )
+    # The trainer shares this process; its C kernels read the variable once.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    trainer = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16).cuda()
+    sync = WeightTransferTrainerFactory.trainer_init(
+        IPCTrainerInitInfo(rank=0),
+        client=_LLMWeightSyncClient(llm),
+        source=ModuleSource(trainer),
+    )
+    # Fixed seeds: across steps, only the weights change what vLLM samples.
+    sp = [
+        SamplingParams(temperature=1.0, max_tokens=32, logprobs=0, seed=i)
+        for i in range(len(prompts))
+    ]
+
+    mismatches, step0_lps = [], None
+    try:
+        for step in range(3):
+            if step > 0:
+                # Stands in for an optimizer step: moves every weight tensor,
+                # including the tied embedding / LM head.
+                torch.manual_seed(step)
+                with torch.no_grad():
+                    for p in trainer.parameters():
+                        p.mul_(1 + 0.01 * torch.randn_like(p))
+                sync.send_weights()
+                # Block hashes don't cover the weights.
+                llm.reset_prefix_cache()
+            outputs = llm.generate(prompts, sp, use_tqdm=False)
+            sampler = [_extract_step_logprobs(o) for o in outputs]
+            trainer_lps = _trainer_logprobs(
+                trainer,
+                [list(o.prompt_token_ids) for o in outputs],
+                [list(tokens) for _, tokens in sampler],
+            )
+            mismatches += _logprob_mismatches(step, sampler, trainer_lps)
+            step_lps = torch.cat([lp for lp, _ in sampler])
+            if step0_lps is None:
+                step0_lps = step_lps
+            elif torch.equal(step_lps, step0_lps):
+                pytest.fail(
+                    f"step {step}: vLLM returned step 0's logprobs, so the "
+                    "weight update did not reach the engine"
+                )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    report = "\n".join(mismatches)
+    if not batch_invariant:
+        print(report)
+        assert mismatches, (
+            "With VLLM_BATCH_INVARIANT=0 in vLLM, the trainer still matched "
+            "every sampled logprob, so this check cannot detect a regression."
+        )
+    elif mismatches:
+        pytest.fail(
+            "A trainer that runs vLLM's batch-invariant kernels must reproduce "
+            f"every sampled logprob bit for bit:\n{report}\n"
+            "If this change alters a kernel or reduction order vLLM runs under "
+            "VLLM_BATCH_INVARIANT=1, update _trainer_logprobs to match."
+        )
+
+
 def _supports_online_fp8() -> bool:
     if current_platform.is_rocm():
         # Imported lazily: this module resolves the GPU arch at import time.
