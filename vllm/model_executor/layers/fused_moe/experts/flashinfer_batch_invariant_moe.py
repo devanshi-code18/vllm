@@ -116,11 +116,15 @@ class FlashInferBatchInvariantFp8Experts(mk.FusedMoEExpertsModular):
         if moe_config.num_experts > _MAX_EXPERTS:
             return False, f"{name} supports at most {_MAX_EXPERTS} experts"
         if (
-            moe_config.swiglu_limit is not None
+            moe_config.has_bias
+            or moe_config.swiglu_limit is not None
             or moe_config.swiglu_alpha is not None
             or moe_config.swiglu_beta is not None
         ):
-            return False, f"{name} does not apply SwiGLU alpha/beta/limit"
+            return False, (
+                f"{name} applies plain SwiGLU without expert biases or "
+                "SwiGLU alpha/beta/limit"
+            )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )

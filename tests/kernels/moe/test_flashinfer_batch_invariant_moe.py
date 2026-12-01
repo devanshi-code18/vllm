@@ -159,10 +159,11 @@ def test_flashinfer_is_opt_in(monkeypatch, vllm_config):
     [
         ({"swiglu_limit": 7.0}, PER_TENSOR),
         ({"swiglu_alpha": 1.702}, PER_TENSOR),
+        ({"has_bias": True}, PER_TENSOR),
         ({"routing_method": RoutingMethodType.Llama4}, PER_TENSOR),
         ({}, (kFp8Static128BlockSym, kFp8Dynamic128Sym)),
     ],
-    ids=["swiglu_limit", "swiglu_alpha", "llama4", "block_fp8"],
+    ids=["swiglu_limit", "swiglu_alpha", "expert_bias", "llama4", "block_fp8"],
 )
 def test_flashinfer_refuses_what_it_does_not_compute(
     batch_invariant, vllm_config, overrides, quant_keys

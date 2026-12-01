@@ -161,8 +161,8 @@ When batch invariance is enabled, vLLM:
 7. With `--moe-backend flashinfer_batch_invariant` on SM100, SM103 and SM107 (FlashInfer >= 0.7.6), runs FP8 MoE layers with
    static per-tensor weight and input scales (for example `nm-testing/Qwen3-30B-A3B-Fp8-v1`) on FlashInfer's batch-invariant
    MoE (`BatchInvariantFp8PerTensorConfig`) instead of the Triton fused MoE kernel. It is opt-in because it computes different
-   bits than the Triton kernel. Block-scaled FP8, dynamic activation scales, SwiGLU alpha/beta/limit, Llama 4 routing and
-   expert parallelism are refused.
+   bits than the Triton kernel. Block-scaled FP8, dynamic activation scales, expert biases, SwiGLU alpha/beta/limit,
+   Llama 4 routing and expert parallelism are refused.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
