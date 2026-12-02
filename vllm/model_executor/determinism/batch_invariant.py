@@ -1064,7 +1064,8 @@ def _rms_norm_kernel(
 
     # Step 2: Compute RMS (root mean square) in float32
     mean_sq = sum_sq / n_cols
-    rms = tl.sqrt(mean_sq + eps)
+    # Inductor types the Python float args of Triton kernels as fp64.
+    rms = tl.sqrt(mean_sq + eps.to(tl.float32))
     inv_rms = 1.0 / rms
 
     # Step 3: Normalize and apply weight

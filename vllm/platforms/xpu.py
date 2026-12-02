@@ -656,14 +656,12 @@ class XPUPlatform(Platform):
     def get_default_ir_op_priority(
         cls, vllm_config: "VllmConfig"
     ) -> "IrOpPriorityConfig":
-        from vllm.config.compilation import CompilationMode
         from vllm.config.kernel import IrOpPriorityConfig
 
         # Native used by default when compiling,
         # use fused kernels where available when no codegen
         cc = vllm_config.compilation_config
-        using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
-        default = ["native"] if using_inductor else ["vllm_c", "native"]
+        default = ["native"] if cc.uses_inductor_kernels() else ["vllm_c", "native"]
 
         return IrOpPriorityConfig.with_default(default, gelu_and_mul_sparse=["native"])
 

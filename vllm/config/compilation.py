@@ -618,8 +618,8 @@ class CompilationConfig:
     - ['none', '+op1', '+op2'] to enable only op1 and op2
 
     By default, all custom ops are enabled when running without Inductor and
-    disabled when running with Inductor: mode>CompilationMode.NONE and
-    backend="inductor".
+    disabled when running with Inductor (mode>CompilationMode.NONE and
+    backend="inductor"), unless `VLLM_BATCH_INVARIANT=1`.
     Inductor generates (fused) Triton kernels for disabled custom ops."""
 
     ir_enable_torch_wrap: bool = None  # type: ignore[assignment]
@@ -1545,6 +1545,17 @@ class CompilationConfig:
             return f"-{op}" not in self.custom_ops
 
         return f"+{op}" in self.custom_ops
+
+    def uses_inductor_kernels(self) -> bool:
+        """Whether Inductor generates the kernels of ops vLLM has kernels for:
+        custom ops default to off and IR ops to their native implementation.
+        Batch invariance keeps vLLM's kernels, as eager does.
+        """
+        return (
+            self.backend == "inductor"
+            and self.mode != CompilationMode.NONE
+            and not envs.VLLM_BATCH_INVARIANT
+        )
 
     def uses_rope_kernel(self) -> bool:
         """Whether RoPE should lower to a kernel instead of Inductor codegen.

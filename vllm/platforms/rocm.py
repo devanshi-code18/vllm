@@ -1118,12 +1118,6 @@ class RocmPlatform(Platform):
         if use_aiter_fp8_linear:
             compilation_config.enable_custom_op_by_default("quant_fp8")
 
-        # Only RMSNorm's custom op reaches rms_norm_batch_invariant. Inductor
-        # lowers the native one to a reduction whose block size it picks by
-        # benchmarking, so the summation order varies with the batch and run.
-        if envs.VLLM_BATCH_INVARIANT:
-            compilation_config.enable_custom_op_by_default("rms_norm")
-
         if use_aiter_fused_se and "-grouped_topk" in compilation_config.custom_ops:
             logger.warning_once(
                 "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS is enabled, which "
@@ -1436,15 +1430,14 @@ class RocmPlatform(Platform):
         cls, vllm_config: "VllmConfig"
     ) -> "IrOpPriorityConfig":
         from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+        from vllm.config.compilation import CUDAGraphMode
         from vllm.config.kernel import IrOpPriorityConfig
 
         # Native used by default when compiling,
         # use vllm_c kernels where available when no codegen
         # TODO(luka/TJ) use aiter, vllm_c, native by default on ROCm
         cc = vllm_config.compilation_config
-        using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
-        default = ["native"] if using_inductor else ["vllm_c", "native"]
+        default = ["native"] if cc.uses_inductor_kernels() else ["vllm_c", "native"]
 
         #  Aiter rms norm perform best when CUDA Graph capture is enabled.
         # TODO(Rohan138/dllehr-amd/rasmith) Change this to be an inclusive

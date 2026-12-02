@@ -13,6 +13,7 @@ from utils import (
     _extract_step_logprobs,
     _prompt_with_tokens,
     _random_prompt,
+    skip_if_not_cuda,
     skip_if_not_cuda_alike,
     skip_unsupported,
 )
@@ -449,6 +450,46 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
     finally:
         with contextlib.suppress(Exception):
             llm.llm_engine.engine_core.shutdown()
+
+
+@skip_if_not_cuda
+@pytest.mark.timeout(1000)
+def test_logprobs_bitwise_compiled_vs_eager(monkeypatch: pytest.MonkeyPatch):
+    """torch.compile must not change the bits of a request (#70740)."""
+    # Models in the tuned matmul table skip torch.compile for breakable graphs.
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    random.seed(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    prompts = [_random_prompt(100, 300) for _ in range(8)]
+    sp = SamplingParams(temperature=0.0, max_tokens=32, logprobs=0)
+
+    results = []
+    for enforce_eager in (True, False):
+        llm = LLM(
+            model=TEST_MODEL,
+            enforce_eager=enforce_eager,
+            max_num_seqs=len(prompts),
+            max_model_len=1024,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=float(
+                os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")
+            ),
+        )
+        try:
+            outs = llm.generate(prompts, sp, use_tqdm=False)
+            results.append([_extract_step_logprobs(o) for o in outs])
+        finally:
+            with contextlib.suppress(Exception):
+                llm.llm_engine.engine_core.shutdown()
+            del llm
+
+    mismatches = []
+    for i, ((lp_e, tok_e), (lp_c, tok_c)) in enumerate(zip(*results)):
+        if tok_e != tok_c:
+            mismatches.append(f"prompt {i}: tokens differ")
+        elif not torch.equal(lp_e, lp_c):
+            delta = torch.max(torch.abs(lp_e - lp_c)).item()
+            mismatches.append(f"prompt {i}: logprobs differ, max|delta|={delta:.3e}")
+    assert not mismatches, "compiled vs eager: " + "; ".join(mismatches)
 
 
 @skip_unsupported

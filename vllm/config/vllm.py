@@ -205,6 +205,9 @@ IS_QUANTIZED = False
 def enable_norm_fusion(cfg: "VllmConfig") -> bool:
     """Enable if either RMS norm or quant FP8 custom op is active;
     otherwise Inductor handles fusion."""
+    # Batch invariance runs the kernels eager runs, not fused replacements.
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
     return (
         cfg.compilation_config.is_custom_op_enabled("rms_norm")
         or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
@@ -217,6 +220,8 @@ def enable_act_fusion(cfg: "VllmConfig") -> bool:
     otherwise Inductor handles fusion.
     Also enable for FP4 models as FP4 quant is always custom so Inductor cannot fuse it.
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
     return (
         cfg.compilation_config.is_custom_op_enabled("silu_and_mul")
         or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
@@ -1970,10 +1975,7 @@ class VllmConfig:
             )
 
         if all(s not in self.compilation_config.custom_ops for s in ("all", "none")):
-            if (
-                self.compilation_config.backend == "inductor"
-                and self.compilation_config.mode != CompilationMode.NONE
-            ):
+            if self.compilation_config.uses_inductor_kernels():
                 self.compilation_config.custom_ops.append("none")
             else:
                 self.compilation_config.custom_ops.append("all")
