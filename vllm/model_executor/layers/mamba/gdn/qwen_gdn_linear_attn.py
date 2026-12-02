@@ -5,6 +5,7 @@
 import functools
 import itertools
 import os
+import weakref
 from collections.abc import Callable
 from typing import Literal
 
@@ -141,8 +142,9 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 
 logger = init_logger(__name__)
 
-# FlashInfer batch-invariant GDN: the per-slot side buffers its pool keeps
-# (flashinfer/batch_invariant/gdn/pool.py).
+# FlashInfer batch-invariant GDN: the open-tail stash shared by all layers, and
+# the per-slot side buffers its pool keeps (flashinfer/batch_invariant/gdn/pool.py).
+_FLASHINFER_BI_STASH: dict[tuple, tuple[torch.Tensor, ...]] = {}
 _FLASHINFER_BI_SIDE = (
     "state_bf16",
     "cnt",
@@ -2555,6 +2557,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_slots = self.vllm_config.scheduler_config.max_num_seqs + 1
         allocated_before = torch.accelerator.memory_allocated(device) / 2**30
         pool = self._flashinfer_bi_alloc(num_slots, num_k_heads, num_v_heads, device)
+        # One stash of open-tail rows serves every layer: a layer builds its
+        # tails' cached rows right after its own prefill (see the end of
+        # _forward_core_flashinfer_bi), before the next layer stashes.
+        stash_key = (device, num_slots, num_k_heads, num_v_heads)
+        gdn_pool = get_pool(pool, num_k_heads)
+        assert "_hist" in vars(gdn_pool)
+        gdn_pool._hist = _FLASHINFER_BI_STASH.get(stash_key)
         n = 65
         qk = torch.full((n, num_k_heads, self.head_k_dim), 0.1, device=device)
         v = torch.full((n, num_v_heads, self.head_v_dim), 0.1, device=device)
@@ -2573,7 +2582,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             gate_domain="log",
             batch_invariant=True,
         )
-        get_pool(pool, num_k_heads).rebuild(pool)
+        gdn_pool.rebuild(pool)
+        if stash_key not in _FLASHINFER_BI_STASH:
+            assert gdn_pool._hist is not None
+            _FLASHINFER_BI_STASH[stash_key] = gdn_pool._hist
+            # Released with the first layer's pool.
+            weakref.finalize(
+                pool.untyped_storage(), _FLASHINFER_BI_STASH.pop, stash_key, None
+            )
         logger.info_once(
             "FlashInfer batch-invariant GDN pool: %d slots per layer, %.2f GiB "
             "per layer with its side state.",
@@ -2684,8 +2700,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefix_lens=attn_metadata.flashinfer_bi_prefix_lens_cpu,
             **kwargs,
         )
-        # Build the open tails' cached rows now, eagerly, so that a decode step
-        # replayed from a CUDA graph can follow this prefill.
+        # Build the open tails' cached rows now, eagerly: a decode step replayed
+        # from a CUDA graph can follow this prefill, and the next layer stashes
+        # into the same shared stash.
         get_pool(pool, num_k_heads).rebuild(pool)
 
     def _forward_flashinfer_prefill(
