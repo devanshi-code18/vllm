@@ -95,7 +95,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -140,6 +140,20 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
     )
 
 logger = init_logger(__name__)
+
+# FlashInfer batch-invariant GDN: the per-slot side buffers its pool keeps
+# (flashinfer/batch_invariant/gdn/pool.py).
+_FLASHINFER_BI_SIDE = (
+    "state_bf16",
+    "cnt",
+    "ring_l",
+    "ring_b",
+    "kn",
+    "m_rows",
+    "x_rows",
+    "vks_rows",
+    "nv_rows",
+)
 
 MAX_FUSED_GDN_MTP_TOKENS = 16  # kMaxMtpTokens in csrc/gdn/fused_gdn_decode.h
 # Below this conservative threshold, overlap in_proj_ba with in_proj_qkvz on the aux
@@ -2540,14 +2554,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_v_heads = self.num_v_heads // self.tp_size
         num_slots = self.vllm_config.scheduler_config.max_num_seqs + 1
         allocated_before = torch.accelerator.memory_allocated(device) / 2**30
-        pool = torch.zeros(
-            num_slots,
-            num_v_heads,
-            self.head_v_dim,
-            self.head_k_dim,
-            dtype=torch.float32,
-            device=device,
-        )
+        pool = self._flashinfer_bi_alloc(num_slots, num_k_heads, num_v_heads, device)
         n = 65
         qk = torch.full((n, num_k_heads, self.head_k_dim), 0.1, device=device)
         v = torch.full((n, num_v_heads, self.head_v_dim), 0.1, device=device)
@@ -2574,6 +2581,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             torch.accelerator.memory_allocated(device) / 2**30 - allocated_before,
         )
         self._flashinfer_bi_pool = pool
+        return pool
+
+    def _flashinfer_bi_alloc(
+        self,
+        num_slots: int,
+        num_k_heads: int,
+        num_v_heads: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """The fp32 pool, with FlashInfer's side buffers moved into one block."""
+        from flashinfer.batch_invariant.gdn.pool import get_pool
+
+        pool = torch.zeros(
+            num_slots,
+            num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            dtype=torch.float32,
+            device=device,
+        )
+        gdn_pool = get_pool(pool, num_k_heads)
+        tensors = {k for k, v in vars(gdn_pool).items() if isinstance(v, torch.Tensor)}
+        assert tensors == {*_FLASHINFER_BI_SIDE, "zero_prefix", "_no_out"}, tensors
+        side = [getattr(gdn_pool, name) for name in _FLASHINFER_BI_SIDE]
+        offsets = list(
+            itertools.accumulate((round_up(t.nbytes, 256) for t in side), initial=0)
+        )
+        block = torch.empty(offsets[-1], dtype=torch.uint8, device=device)
+        for name, t, offset in zip(_FLASHINFER_BI_SIDE, side, offsets):
+            view = block[offset : offset + t.nbytes].view(t.dtype).view(t.shape)
+            setattr(gdn_pool, name, view.copy_(t))
         return pool
 
     def _forward_core_flashinfer_bi(
