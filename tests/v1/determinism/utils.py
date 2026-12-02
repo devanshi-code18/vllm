@@ -74,6 +74,15 @@ if IS_GDN_MODEL:
     )
     for device in ("xpu", "rocm"):
         DEVICE_BACKENDS[device] = DeviceConfig(available=False, backends=[])
+# "flashinfer" runs FlashInfer's batch-invariant GDN class (SM100/103/107), whose
+# decode rows equal its prefill rows.
+GDN_LLM_KWARGS: dict = (
+    dict(gdn_prefill_backend="flashinfer", enable_prefix_caching=False)
+    if IS_GDN_MODEL
+    and os.getenv("VLLM_TEST_GDN_PREFILL_BACKEND") == "flashinfer"
+    and any(current_platform.is_device_capability(c) for c in (100, 103, 107))
+    else {}
+)
 
 # Only include backends for devices that are actually available.
 BACKENDS: list[str] = sorted(

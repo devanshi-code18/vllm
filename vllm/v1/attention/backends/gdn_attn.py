@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import numpy as np
 import torch
 
 from vllm import envs
@@ -195,6 +196,13 @@ class GDNAttentionMetadata:
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
     aiter_prefill_metadata: object | None = None
+    # FlashInfer's batch-invariant class: each row's pool slot (its request
+    # index + 1, 0 for padding); for batches with prefills, the host offsets,
+    # tokens computed before this step, and the rows that start a sequence.
+    flashinfer_bi_slots: torch.Tensor | None = None
+    flashinfer_bi_cu_seqlens_cpu: list[int] | None = None
+    flashinfer_bi_prefix_lens_cpu: torch.Tensor | None = None
+    flashinfer_bi_new_rows: torch.Tensor | None = None
 
     # The following attributes are for triton implementation of causal_conv1d
     nums_dict: dict | None = None
@@ -241,7 +249,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         )
 
         self.gdn_prefill_backend: Literal[
-            "triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "hip"
+            "triton",
+            "flashinfer",
+            "flashinfer_bi",
+            "cutedsl",
+            "aiter_flydsl",
+            "sycl",
+            "hip",
         ]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
         self._check_chunk_metadata_override(type(self), self.gdn_prefill_backend)
@@ -301,6 +315,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             dtype=torch.int32,
             device=device,
         )
+        if self.gdn_prefill_backend == "flashinfer_bi":
+            self.flashinfer_bi_slots = torch.zeros(
+                max(
+                    self.decode_cudagraph_max_bs,
+                    vllm_config.scheduler_config.max_num_seqs,
+                ),
+                dtype=torch.int32,
+                device=device,
+            )
         self.spec_sequence_masks: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs,),
             dtype=torch.bool,
@@ -660,7 +683,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         cu_seqlens=prefill_query_start_loc,
                     )
                 )
-            elif self.gdn_prefill_backend != "flashinfer":
+            elif self.gdn_prefill_backend not in ("flashinfer", "flashinfer_bi"):
                 # FlashInfer's chunk kernel consumes cu_seqlens directly and
                 # never reads chunk_indices/chunk_offsets, so skip the FLA
                 # metadata (CPU compute + H2D copies) entirely.
@@ -696,6 +719,37 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_has_initial_state = has_initial_state
         else:
             has_initial_state = None
+
+        flashinfer_bi_slots: torch.Tensor | None = None
+        flashinfer_bi_cu_seqlens_cpu: list[int] | None = None
+        flashinfer_bi_prefix_lens_cpu: torch.Tensor | None = None
+        flashinfer_bi_new_rows: torch.Tensor | None = None
+        if self.gdn_prefill_backend == "flashinfer_bi":
+            if m.req_idx is None:
+                raise RuntimeError(
+                    "FlashInfer's batch-invariant GDN class needs the request "
+                    "index of the model runner v2."
+                )
+            slots_cpu = np.zeros(m.num_reqs, dtype=np.int32)
+            num_indexed = min(len(m.req_idx), m.num_reqs)
+            slots_cpu[:num_indexed] = m.req_idx[:num_indexed] + 1
+            flashinfer_bi_slots = async_tensor_h2d(
+                slots_cpu, out=self.flashinfer_bi_slots[: m.num_reqs]
+            )
+        if self.gdn_prefill_backend == "flashinfer_bi" and num_prefills > 0:
+            assert non_spec_query_start_loc_cpu is not None
+            assert m.seq_lens_cpu_upper_bound is not None
+            num_rows = num_decodes + num_prefills
+            cu_cpu = non_spec_query_start_loc_cpu[: num_rows + 1]
+            flashinfer_bi_cu_seqlens_cpu = cu_cpu.tolist()
+            flashinfer_bi_prefix_lens_cpu = (
+                m.seq_lens_cpu_upper_bound[:num_rows] - cu_cpu.diff()
+            ).to(torch.int32)
+            new_rows = (flashinfer_bi_prefix_lens_cpu == 0).nonzero().flatten()
+            if new_rows.numel():
+                flashinfer_bi_new_rows = async_tensor_h2d(
+                    new_rows.tolist(), query_start_loc.device, torch.int64
+                )
 
         checkpoint: MambaPrefillCheckpointMetadata | None = None
         if num_prefills > 0:
@@ -839,6 +893,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
             aiter_prefill_metadata=aiter_prefill_metadata,
+            flashinfer_bi_slots=flashinfer_bi_slots,
+            flashinfer_bi_cu_seqlens_cpu=flashinfer_bi_cu_seqlens_cpu,
+            flashinfer_bi_prefix_lens_cpu=flashinfer_bi_prefix_lens_cpu,
+            flashinfer_bi_new_rows=flashinfer_bi_new_rows,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
             spec_state_indices_tensor=spec_state_indices_tensor,

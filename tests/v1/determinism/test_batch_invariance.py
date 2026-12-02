@@ -9,6 +9,7 @@ import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    GDN_LLM_KWARGS,
     IS_GDN_MODEL,
     TEST_MODEL,
     _extract_step_logprobs,
@@ -717,9 +718,10 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 @skip_if_not_cuda_alike
 @pytest.mark.skipif(
-    IS_GDN_MODEL,
+    IS_GDN_MODEL and not GDN_LLM_KWARGS,
     reason="GDN decodes with a recurrent kernel and prefills with a chunked "
-    "one; batch invariance does not make the two bitwise equal.",
+    "one; only FlashInfer's batch-invariant class "
+    "(VLLM_TEST_GDN_PREFILL_BACKEND=flashinfer, SM100/103/107) makes them equal.",
 )
 @pytest.mark.parametrize(
     "backend", ["TRITON_ATTN"] if current_platform.is_rocm() else ["FLASH_ATTN"]
@@ -750,6 +752,7 @@ def test_decode_logprobs_match_prefill_logprobs(
         max_model_len=8192,
         dtype="auto",
         attention_config={"backend": backend},
+        **GDN_LLM_KWARGS,
     )
 
     # Use a few test prompts
