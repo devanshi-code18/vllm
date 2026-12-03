@@ -190,6 +190,30 @@ def _assert_rows_bit_identical(small, large, msg):
 
 
 @skip_if_not_cuda_alike
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("n_extra", [3, 299])
+def test_rms_norm_batch_invariant_fp32_weight_residual(
+    dtype: torch.dtype, n_extra: int
+):
+    """GemmaRMSNorm's fp32 `1 + w` weight with a residual takes the Triton
+    kernel, which adds in fp32 like the native op and is batch invariant."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    x = torch.randn(1 + n_extra, 2304, dtype=dtype, device=device)
+    residual = torch.randn_like(x)
+    weight = torch.randn(2304, device=device) + 1.0
+
+    out, residual_out = rms_norm_batch_invariant(x, weight, 1e-6, residual)
+    out_1, residual_out_1 = rms_norm_batch_invariant(x[:1], weight, 1e-6, residual[:1])
+    assert torch.equal(out[:1], out_1)
+    assert torch.equal(residual_out[:1], residual_out_1)
+    total = x.float() + residual.float()
+    assert torch.equal(residual_out, total.to(dtype))
+    reference = _rms_norm_reference(total, weight, 1e-6).to(dtype)
+    torch.testing.assert_close(out, reference, rtol=1e-2, atol=1e-2)
+
+
+@skip_if_not_cuda_alike
 @pytest.mark.parametrize("hidden_size", [512, 4096])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("seed", list(range(4)))

@@ -454,7 +454,11 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
 
 @skip_if_not_cuda
 @pytest.mark.timeout(1000)
-def test_logprobs_bitwise_compiled_vs_eager(monkeypatch: pytest.MonkeyPatch):
+# Gemma-2's RMSNorm has an fp32 weight, which vLLM's C RMSNorm kernel rejects.
+@pytest.mark.parametrize("model", [TEST_MODEL, "google/gemma-2-2b-it"])
+def test_logprobs_bitwise_compiled_vs_eager(
+    monkeypatch: pytest.MonkeyPatch, model: str
+):
     """torch.compile must not change the bits of a request (#70740)."""
     # Models in the tuned matmul table skip torch.compile for breakable graphs.
     monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
@@ -465,7 +469,7 @@ def test_logprobs_bitwise_compiled_vs_eager(monkeypatch: pytest.MonkeyPatch):
     results = []
     for enforce_eager in (True, False):
         llm = LLM(
-            model=TEST_MODEL,
+            model=model,
             enforce_eager=enforce_eager,
             max_num_seqs=len(prompts),
             max_model_len=1024,

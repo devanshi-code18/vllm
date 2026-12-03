@@ -178,6 +178,12 @@ class GemmaRMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if envs.VLLM_BATCH_INVARIANT:
+            # One kernel in eager and compiled runs: Inductor would lower the
+            # native op's mean itself instead of using the batch-invariant one.
+            return rms_norm_batch_invariant(
+                x, self.weight.float() + 1.0, self.variance_epsilon, residual
+            )
         return self.forward_native(x, residual)
 
     def forward_xpu(

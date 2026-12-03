@@ -1033,6 +1033,8 @@ def mean_batch_invariant(input, dim, keepdim=False, dtype: torch.dtype | None = 
 @triton.jit
 def _rms_norm_kernel(
     input_ptr,
+    residual_ptr,
+    residual_out_ptr,
     weight_ptr,
     output_ptr,
     input_row_stride,
@@ -1041,6 +1043,7 @@ def _rms_norm_kernel(
     eps,
     BLOCK_SIZE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
 ):
     """Compute RMS normalization along the last dimension of a 2D tensor.
     RMS Norm: y = x / sqrt(mean(x^2) + eps) * weight
@@ -1059,6 +1062,9 @@ def _rms_norm_kernel(
         vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
         # Convert to float32 for accumulation to prevent overflow
         vals_f32 = vals.to(tl.float32)
+        if HAS_RESIDUAL:
+            res = tl.load(residual_ptr + row_idx * n_cols + col_idx, mask=mask)
+            vals_f32 += res.to(tl.float32)
         sq_vals = vals_f32 * vals_f32
         sum_sq += tl.sum(tl.where(mask, sq_vals, 0.0))
 
@@ -1075,6 +1081,14 @@ def _rms_norm_kernel(
         vals = tl.load(row_start_ptr + col_idx, mask=mask, other=0.0)
         # Compute in float32 then convert back to input dtype
         vals_f32 = vals.to(tl.float32)
+        if HAS_RESIDUAL:
+            res = tl.load(residual_ptr + row_idx * n_cols + col_idx, mask=mask)
+            vals_f32 += res.to(tl.float32)
+            tl.store(
+                residual_out_ptr + row_idx * n_cols + col_idx,
+                vals_f32.to(vals.dtype),
+                mask=mask,
+            )
         output_f32 = vals_f32 * inv_rms
         if HAS_WEIGHT:
             weight = tl.load(weight_ptr + col_idx, mask=mask, other=1.0)
@@ -1107,10 +1121,11 @@ def rms_norm_batch_invariant(
         assert input.shape == residual.shape, (
             f"Input shape {input.shape} must match residual shape {residual.shape}"
         )
-        import vllm._custom_ops as ops
+        if weight is None or weight.dtype == input.dtype:
+            import vllm._custom_ops as ops
 
-        ops.fused_add_rms_norm(input, residual, weight, eps)
-        return input, residual
+            ops.fused_add_rms_norm(input, residual, weight, eps)
+            return input, residual
 
     if weight is not None:
         assert weight.dim() == 1, "Weight must be 1-dimensional"
@@ -1128,10 +1143,15 @@ def rms_norm_batch_invariant(
     n_rows, n_cols = input_2d.shape
 
     output = torch.empty_like(input_2d)
+    if residual is not None:
+        residual_2d = residual.reshape(-1, n_cols).contiguous()
+        residual_out = torch.empty_like(residual_2d)
     BLOCK_SIZE = 1024
     grid = (n_rows,)
     _rms_norm_kernel[grid](
         input_2d,
+        residual_2d if residual is not None else input_2d,
+        residual_out if residual is not None else output,
         weight if weight is not None else input_2d,
         output,
         input_2d.stride(0),
@@ -1140,7 +1160,10 @@ def rms_norm_batch_invariant(
         eps,
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_WEIGHT=weight is not None,
+        HAS_RESIDUAL=residual is not None,
     )
+    if residual is not None:
+        return output.reshape(original_shape), residual_out.reshape(original_shape)
     return output.reshape(original_shape)
 
 
