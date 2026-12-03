@@ -194,6 +194,9 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     # max_position_embeddings is raised to the target's max_model_len where its
     # RoPE type allows.
     shares_target_positions: ClassVar[bool] = True
+    # An independent draft model: a model's own checkpoint loads as that model,
+    # not as its family's draft head (e.g. MTP).
+    independent_draft: ClassVar[bool] = False
 
     @property
     def max_model_len(self) -> int | None:
@@ -311,6 +314,8 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         return SpeculativeConfig.compose_draft_hf_overrides(
             spec.target_model_config.hf_overrides,
             cls.transformers_backend_hf_overrides(spec),
+            # Without a method, the mapping detects the checkpoint's speculator.
+            map_to_draft_head=not (cls.independent_draft and spec.method is not None),
         )
 
     @classmethod

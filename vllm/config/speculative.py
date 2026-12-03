@@ -786,6 +786,7 @@ class SpeculativeConfig:
     def hf_config_override(
         hf_config: PreTrainedConfig,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        map_to_draft_head: bool = True,
     ) -> PreTrainedConfig:
         if transformers_mtp_overrides is not None:
             # The Transformers modeling backend builds the MTP draft from the
@@ -814,6 +815,22 @@ class SpeculativeConfig:
             ):
                 hf_config.dspark_target_layer_ids = hf_config.target_layer_ids
             return hf_config
+        if hf_config.model_type in ("gemma4_assistant", "gemma4_unified_assistant"):
+            hf_config.model_type = "gemma4_mtp"
+            text_config = getattr(hf_config, "text_config", hf_config)
+            # The assistant runs all decoder layers in a single forward
+            # call to produce one draft token, so n_predict=1.
+            # num_kv_shared_layers must be 0: cross-model KV sharing is
+            # set up by the proposer after model construction.
+            if hasattr(text_config, "num_kv_shared_layers"):
+                text_config.num_kv_shared_layers = 0
+            hf_config.update({"n_predict": 1, "architectures": ["Gemma4MTPModel"]})
+            return hf_config
+        if not map_to_draft_head:
+            return hf_config
+        # Rewrites to a class that sets `speculator_config_class` go above, so
+        # a mismatched method is still reported. Below, a model's own
+        # checkpoint is mapped to its family's draft model.
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):
@@ -1262,17 +1279,6 @@ class SpeculativeConfig:
 
             hf_config = Inkling2DSparkConfig.from_target(hf_config)
 
-        if hf_config.model_type in ("gemma4_assistant", "gemma4_unified_assistant"):
-            hf_config.model_type = "gemma4_mtp"
-            text_config = getattr(hf_config, "text_config", hf_config)
-            # The assistant runs all decoder layers in a single forward
-            # call to produce one draft token, so n_predict=1.
-            # num_kv_shared_layers must be 0: cross-model KV sharing is
-            # set up by the proposer after model construction.
-            if hasattr(text_config, "num_kv_shared_layers"):
-                text_config.num_kv_shared_layers = 0
-            hf_config.update({"n_predict": 1, "architectures": ["Gemma4MTPModel"]})
-
         if initial_architecture == "DSparkMiniMaxDraftModel":
             quantization_config = getattr(hf_config, "quantization_config", None)
             hf_config = getattr(hf_config, "text_config", hf_config)
@@ -1350,9 +1356,10 @@ class SpeculativeConfig:
         target_hf_overrides: Callable[[PreTrainedConfig], PreTrainedConfig],
         hf_config: PreTrainedConfig,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        map_to_draft_head: bool = True,
     ) -> PreTrainedConfig:
         hf_config = SpeculativeConfig.hf_config_override(
-            hf_config, transformers_mtp_overrides
+            hf_config, transformers_mtp_overrides, map_to_draft_head
         )
         return target_hf_overrides(hf_config)
 
@@ -1376,6 +1383,7 @@ class SpeculativeConfig:
         target_hf_overrides: dict[str, Any],
         hf_config: PreTrainedConfig,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        map_to_draft_head: bool = True,
     ) -> PreTrainedConfig:
         """Apply dict rope overrides, then the draft arch rewrite.
 
@@ -1392,13 +1400,14 @@ class SpeculativeConfig:
         }
         ModelConfig._apply_dict_overrides(hf_config, overrides)
         return SpeculativeConfig.hf_config_override(
-            hf_config, transformers_mtp_overrides
+            hf_config, transformers_mtp_overrides, map_to_draft_head
         )
 
     @staticmethod
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        map_to_draft_head: bool = True,
     ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
@@ -1414,6 +1423,11 @@ class SpeculativeConfig:
         stays target-only so the draft max-model-len clamp keeps holding
         (#63909).
 
+        `map_to_draft_head=False` loads a model's own checkpoint as that model
+        instead of its family's draft model (e.g. MTP). DSpark, DFlash2 and
+        Gemma 4 assistant drafts, whose classes declare their speculator, are
+        normalized either way.
+
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
         fail with `Can't get local object` during pickling. Bind the
@@ -1425,12 +1439,14 @@ class SpeculativeConfig:
                 SpeculativeConfig._apply_composed_hf_override,
                 target_hf_overrides,
                 transformers_mtp_overrides=transformers_mtp_overrides,
+                map_to_draft_head=map_to_draft_head,
             )
 
         if not isinstance(target_hf_overrides, Mapping) or not target_hf_overrides:
             return functools.partial(
                 SpeculativeConfig.hf_config_override,
                 transformers_mtp_overrides=transformers_mtp_overrides,
+                map_to_draft_head=map_to_draft_head,
             )
 
         draft_overrides = SpeculativeConfig._select_draft_hf_overrides(
@@ -1440,12 +1456,14 @@ class SpeculativeConfig:
             return functools.partial(
                 SpeculativeConfig.hf_config_override,
                 transformers_mtp_overrides=transformers_mtp_overrides,
+                map_to_draft_head=map_to_draft_head,
             )
 
         return functools.partial(
             SpeculativeConfig._apply_dict_then_arch_override,
             draft_overrides,
             transformers_mtp_overrides=transformers_mtp_overrides,
+            map_to_draft_head=map_to_draft_head,
         )
 
     def get_subfolder_checkpoint(

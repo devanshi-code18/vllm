@@ -16,6 +16,7 @@ class StandaloneARSpeculatorConfig(DraftModelSpeculatorConfig):
     one_token_draft_decodes = True
     # An independent model with its own positional limit.
     shares_target_positions = False
+    independent_draft = True
 
     @property
     def num_lookahead_tokens(self) -> int:

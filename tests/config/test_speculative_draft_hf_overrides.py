@@ -549,3 +549,53 @@ def test_mtp_draft_architecture_follows_target_model_impl(
     draft = speculative_config.draft_model_config
     assert draft.architecture == architecture
     assert draft.hf_config.n_predict == 1
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("method", "architecture"),
+    [("draft_model", "Glm4MoeForCausalLM"), (None, "Glm4MoeMTPModel")],
+)
+def test_draft_model_keeps_checkpoint_architecture(
+    tmp_path, method: str | None, architecture: str
+):
+    """A draft model from a family with MTP drafts (e.g. GLM-4.5-Air drafting
+    for GLM-4.6) loads as itself, not as its MTP head. Without a method, the
+    checkpoint is still detected as an MTP draft."""
+    config = AutoConfig.for_model("glm4_moe", num_nextn_predict_layers=1)
+    config.architectures = ["Glm4MoeForCausalLM"]
+    config.save_pretrained(tmp_path)
+
+    speculative_config = SpeculativeConfig(
+        method=method,
+        model=str(tmp_path),
+        num_speculative_tokens=3,
+        target_model_config=ModelConfig(str(tmp_path), skip_tokenizer_init=True),
+        target_parallel_config=ParallelConfig(),
+    )
+
+    assert speculative_config.method == (method or "mtp")
+    assert speculative_config.draft_model_config.architecture == architecture
+
+
+@pytest.mark.cpu_test
+def test_draft_model_rejects_draft_checkpoints_of_other_methods(tmp_path):
+    """Draft checkpoints are still normalized under method="draft_model", so a
+    DSpark draft is reported as one instead of loading as another model."""
+    target = AutoConfig.for_model("qwen3")
+    target.architectures = ["Qwen3ForCausalLM"]
+    target.save_pretrained(tmp_path / "target")
+    draft = AutoConfig.for_model("qwen3")
+    draft.architectures = ["DSparkDraftModel"]
+    draft.save_pretrained(tmp_path / "draft")
+
+    with pytest.raises(ValueError, match="is a 'dspark' checkpoint"):
+        SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path / "draft"),
+            num_speculative_tokens=3,
+            target_model_config=ModelConfig(
+                str(tmp_path / "target"), skip_tokenizer_init=True
+            ),
+            target_parallel_config=ParallelConfig(),
+        )
