@@ -10007,3 +10007,27 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def test_reproducible_request_marks_step_and_skips_default_prefix_blocks():
+    """With `--reproducible per-request`, only a step that schedules a
+    reproducible request is batch-invariant, and a reproducible request never
+    hits prefix blocks that a default step wrote."""
+    scheduler = create_scheduler(enable_prefix_caching=True, reproducible="per-request")
+
+    def request(req_id: str, reproducible: bool) -> Request:
+        params = SamplingParams(max_tokens=4, reproducible=reproducible)
+        (req,) = create_requests(
+            1, num_tokens=64, same_prompt=True, req_ids=[req_id], sampling_params=params
+        )
+        return req
+
+    scheduler.add_request(request("default", reproducible=False))
+    assert not scheduler.schedule().batch_invariant
+
+    scheduler.add_request(request("default_again", reproducible=False))
+    scheduler.add_request(request("reproducible", reproducible=True))
+    output = scheduler.schedule()
+    assert output.batch_invariant
+    num_computed = {r.req_id: r.num_computed_tokens for r in output.scheduled_new_reqs}
+    assert num_computed == {"default_again": 48, "reproducible": 0}

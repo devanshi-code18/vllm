@@ -19,7 +19,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.model import RunnerOption
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import ReproducibleMode, SchedulerPolicy
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -101,6 +101,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    reproducible: ReproducibleMode = "off",
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -153,6 +154,7 @@ def create_scheduler(
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
+        reproducible=reproducible,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(
