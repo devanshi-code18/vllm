@@ -723,6 +723,10 @@ def kernel_unified_attention(
             else:
                 sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
             V = tl.where(sw_mask_v, V, 0.0)
+            if USE_PER_TOKEN_HEAD_SCALES:
+                v_token_head_scales = tl.where(
+                    tl.reshape(sw_mask_v, (TILE_SIZE,)), v_token_head_scales, 0.0
+                )
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
             P_v = (P * v_token_head_scales[None, :]).to(V.dtype)

@@ -749,3 +749,77 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("query_lens", [[1, 1, 1, 1], [20, 9]])
+@torch.inference_mode()
+def test_triton_unified_attention_per_token_head_window_null_block(
+    qcfg: QuantConfig, query_lens: list[int]
+):
+    """Sliding-window blocks freed before the window point at the null block 0,
+    which kernels still load in the tile holding the window start. Its scales
+    must not reach the output (0 * NaN = NaN)."""
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    window, block_size, num_kv_heads, num_heads, head_size = 128, 16, 2, 8, 64
+    context_lens = [656, 1000, 777, 250][: len(query_lens)]
+    seq_lens = [c + q for c, q in zip(context_lens, query_lens)]
+    max_blocks = cdiv(max(seq_lens), block_size)
+    num_blocks = 1 + len(seq_lens) * max_blocks
+    block_tables = torch.zeros(len(seq_lens), max_blocks, dtype=torch.int32)
+    for i, c in enumerate(context_lens):
+        first_live = max(0, c - window + 1) // block_size
+        for j in range(first_live, cdiv(seq_lens[i], block_size)):
+            block_tables[i, j] = 1 + i * max_blocks + j
+
+    shape = (num_blocks, block_size, num_kv_heads, head_size)
+    if qcfg.kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+        shape = (*shape[:3], head_size // 2)
+        k_cache, v_cache = (
+            torch.randint(0, 256, shape, dtype=torch.uint8) for _ in "kv"
+        )
+    elif qcfg.cache_dtype == torch.int8:
+        k_cache, v_cache = (
+            torch.randint(-127, 128, shape, dtype=torch.int8) for _ in "kv"
+        )
+    else:
+        k_cache, v_cache = (
+            torch.randn(shape).clamp(-4, 4).to(qcfg.cache_dtype) for _ in "kv"
+        )
+    k_scale, v_scale = (torch.rand(shape[:3]) * 0.02 + 1e-3 for _ in "kv")
+    k_cache[0], v_cache[0], k_scale[0] = 0, 0, 0
+    query = torch.randn(sum(query_lens), num_heads, head_size, dtype=torch.bfloat16)
+    cu_query_lens = torch.tensor([0] + query_lens).cumsum(0, dtype=torch.int32)
+
+    def run(null_v_scale: float) -> torch.Tensor:
+        v_scale[0] = null_v_scale
+        out = torch.empty_like(query)
+        unified_attention(
+            q=query,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=cu_query_lens,
+            seqused_k=torch.tensor(seq_lens, dtype=torch.int32),
+            max_seqlen_q=max(query_lens),
+            max_seqlen_k=max(seq_lens),
+            softmax_scale=head_size**-0.5,
+            causal=True,
+            window_size=(window - 1, 0),
+            block_table=block_tables,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            kv_quant_mode=qcfg.kv_quant_mode,
+            k_scale_cache=k_scale,
+            v_scale_cache=v_scale,
+        )
+        return out
+
+    clean = run(0.0)
+    assert clean.isfinite().all()
+    torch.testing.assert_close(run(float("nan")), clean, atol=0, rtol=0)
