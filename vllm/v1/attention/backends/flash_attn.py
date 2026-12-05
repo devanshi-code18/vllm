@@ -1249,6 +1249,18 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        # FA3 picks its kernel for head size <= 64 from max_seqlen_q (one or two
+        # MMA warpgroups at 64, non-causal decode at 1); floor it so every batch
+        # runs the same kernel.
+        self.batch_invariant_min_seqlen_q = 0
+        if (
+            self.batch_invariant_enabled
+            and self.vllm_flash_attn_version == 3
+            and head_size <= 64
+        ):
+            self.batch_invariant_min_seqlen_q = max(
+                2, 64 // self.num_queries_per_kv + 1
+            )
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1430,7 +1442,9 @@ class FlashAttentionImpl(AttentionImpl):
 
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
+        max_seqlen_q = max(
+            attn_metadata.max_query_len, self.batch_invariant_min_seqlen_q
+        )
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
         scheduler_metadata = attn_metadata.scheduler_metadata
