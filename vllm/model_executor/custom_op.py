@@ -8,6 +8,8 @@ import torch.nn as nn
 
 from vllm.config import get_cached_compilation_config
 from vllm.logger import init_logger
+from vllm.model_executor.determinism import step as determinism_step
+from vllm.model_executor.determinism.step import per_request_enabled
 from vllm.model_executor.utils import maybe_disable_graph_partition
 from vllm.platforms import current_platform
 
@@ -129,8 +131,18 @@ class CustomOp(nn.Module):
         super().__init__()
         self._enforce_enable = enforce_enable
         self._forward_method = self.dispatch_forward(compile_native=compile_native)
+        # `--reproducible per-request`: invariant steps run the uncompiled model
+        # with every custom op enabled, as `VLLM_BATCH_INVARIANT=1` does.
+        self._forward_method_invariant = (
+            self._dispatch_forward_invariant() if per_request_enabled() else None
+        )
 
     def forward(self, *args, **kwargs):
+        if (
+            determinism_step._step_invariant
+            and self._forward_method_invariant is not None
+        ):
+            return self._forward_method_invariant(*args, **kwargs)
         return self._forward_method(*args, **kwargs)
 
     def forward_native(self, *args, **kwargs):
@@ -191,6 +203,18 @@ class CustomOp(nn.Module):
             # opaque torch custom op (e.g. fused_moe, unified_attention, etc.)
             return self.maybe_compile(self.forward_native, enable=compile_native)
 
+        return self._platform_forward()
+
+    def _dispatch_forward_invariant(self):
+        """Forward for invariant steps: the platform kernel unless disabled."""
+        custom_ops = get_cached_compilation_config().custom_ops
+        if hasattr(self.__class__, "name") and f"-{self.__class__.name}" in (
+            custom_ops
+        ):
+            return self.forward_native
+        return self._platform_forward()
+
+    def _platform_forward(self):
         if current_platform.is_rocm():
             return self.forward_hip
         elif current_platform.is_cpu():
