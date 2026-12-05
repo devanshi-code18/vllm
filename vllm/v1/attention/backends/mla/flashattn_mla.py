@@ -133,6 +133,16 @@ class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]
         device: torch.device,
     ):
         interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and self.query_len_support == QueryLenSupport.VARLEN
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            # A request's new tokens per step pick MHA or the decode kernel, and
+            # chunking and prefix caching change that count; always use decode.
+            self.reorder_batch_threshold = (
+                vllm_config.scheduler_config.max_num_batched_tokens
+            )
         super().__init__(
             kv_cache_spec,
             layer_names,

@@ -17,10 +17,12 @@ from vllm.config import get_layers_from_vllm_config
 from vllm.inputs import TokensPrompt
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 # Each mixes sliding-window (128 tokens) and full-attention layers, with sinks.
 GRANITE_SWA = "ibm-granite/granite-swash-2b"
 GPT_OSS = "openai/gpt-oss-20b"
+MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite-Chat"
 IS_HOPPER = current_platform.is_cuda() and current_platform.is_device_capability(90)
 MAX_MODEL_LEN = 2048
 # Not a multiple of any block size, so chunk starts differ between hit and miss.
@@ -53,6 +55,10 @@ def _engines() -> list[tuple[str, str, int | None]]:
     ]
     if IS_HOPPER and "FLASH_ATTN" in BACKENDS:
         engines.append((TEST_MODEL, "FLASH_ATTN", 2))
+    # TRITON_MLA, the other batch-invariant MLA backend, turns prefix caching
+    # off under batch invariance, so it has no hit to compare.
+    if IS_HOPPER and flash_attn_supports_mla():
+        engines.append((MLA_MODEL, "FLASH_ATTN_MLA", None))
     return engines
 
 
