@@ -182,11 +182,10 @@ def test_prefix_cache_hit_matches_miss(engine, case, request):
     prefix = PREFIX_TOKENS // block * block + (block // 2 if case == "mid_block" else 0)
     shared, suffix = ids(prefix), ids(SUFFIX_TOKENS)
     target = shared + suffix
-    warm = (
-        target
-        if case == "resend"
-        else shared + [suffix[0] + 1] + ids(SUFFIX_TOKENS - 1)
-    )
+    # With prefix_cache_retention_interval=0 (the default), sliding-window groups
+    # cache only the window ending at the prompt's end, so a warm-up that runs
+    # past the prefix leaves them no blocks to hit at the prefix.
+    warm = target if case == "resend" else shared
     # Rows from here on are scored; the cache may serve whole blocks before it.
     score_from = len(target) - 8 if case == "resend" else prefix
     score = SamplingParams(
