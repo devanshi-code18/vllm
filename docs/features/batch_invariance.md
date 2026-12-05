@@ -119,6 +119,31 @@ for output in outputs:
     print(f"Generated: {generated_text!r}\n")
 ```
 
+## Prefix Caching
+
+Prefix caching stays on with batch invariance. On the backends marked as passing below, a request returns the same token ids and logprob bits whether its prefix was read from the prefix cache or the request ran alone on an empty cache, at any chunk size. On those backends a repeated prompt, a GRPO group that samples one prompt several times, and a rerun on a warm server get the bits of a cold run.
+
+Every attention backend whose `supports_batch_invariance()` returns `True` is required to keep this contract. `tests/v1/determinism/test_prefix_cache_batch_invariance.py` checks it on `FLASH_ATTN`, `TRITON_ATTN` and `FLEX_ATTENTION`, with chunked prefill on and off, for a shared prefix that ends on a block boundary or mid-block, for the same prompt sent again, and for a hit inside a batch of other requests. It asserts the expected number of cached tokens, then compares every scored prompt row and the decode steps after the hit bitwise.
+
+| Backend | Full attention | Sliding-window layers |
+| --- | --- | --- |
+| `FLASH_ATTN`, FlashAttention 2 (Ampere; Blackwell under batch invariance; `flash_attn_version=2`) | Passes (B200, H100) | Not tested |
+| `FLASH_ATTN`, FlashAttention 3 (Hopper) | Passes (H100) | Not yet ([#70717](https://github.com/vllm-project/vllm/issues/70717)) |
+| `TRITON_ATTN` | Passes (B200, H100) | Passes (B200, H100) |
+| `FLEX_ATTENTION` | Passes (B200, H100); NaN in unwritten KV slots reaches the output ([#71782](https://github.com/vllm-project/vllm/issues/71782)) | Not tested |
+| `FLASH_ATTN_MLA` (Hopper) | Not yet ([#72489](https://github.com/vllm-project/vllm/issues/72489)) | - |
+| `TRITON_MLA` | Prefix caching is off under batch invariance | - |
+
+Until [#70717](https://github.com/vllm-project/vllm/issues/70717) is fixed, run models with sliding-window layers on `TRITON_ATTN` on Hopper:
+
+```bash
+VLLM_BATCH_INVARIANT=1 vllm serve openai/gpt-oss-20b --attention-config.backend TRITON_ATTN
+```
+
+Not covered yet: multimodal inputs ([#70266](https://github.com/vllm-project/vllm/issues/70266)), `FLASHINFER` (not batch invariant yet), ROCm and XPU (supported by `TRITON_ATTN`, but no CI step runs the suite there), tensor and context parallelism, KV loaded through a KV connector or offloading, prefix hits on Mamba or linear-attention state, and speculative decoding.
+
+To check another model from a vLLM source checkout, run `VLLM_TEST_MODEL=<model> pytest tests/v1/determinism/test_prefix_cache_batch_invariance.py -k <backend>`. For a model with sliding-window layers, use `-k TRITON_ATTN` until [#70717](https://github.com/vllm-project/vllm/issues/70717) is fixed.
+
 ## Tested Models
 
 Batch invariance has been tested and verified on the following models:
