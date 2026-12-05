@@ -1075,6 +1075,10 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
 
         manager = runner.cudagraph_manager
         assert manager is not None
+        # `--reproducible per-request` captures a second, batch-invariant set.
+        managers = [manager]
+        if runner.invariant_cudagraph_manager is not None:
+            managers.append(runner.invariant_cudagraph_manager)
 
         # Don't count profiling captures; the real capture_model() runs later.
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
@@ -1086,7 +1090,14 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
-            manager.pool = throwaway_pool
+            mem_samples: list[list[int]] = []
+            for m in managers:
+                m.pool = throwaway_pool
+                m._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
+                samples: list[int] = []
+                m._capture_mem_samples = samples
+                mem_samples.append(samples)
+            del m
             if manager.use_breakable_cg:
                 # Create the breakable runner before the wrapper pool swap so
                 # its pool is covered as well.
@@ -1103,9 +1114,6 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                     for name, value in vars(speculator).items()
                     if isinstance(value, CudaGraphManager)
                 ]
-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
-            mem_samples: list[int] = []
-            manager._capture_mem_samples = mem_samples
 
             with capture_outside_cumem_pool():
                 measured = int(runner.capture_model(profile_only=True))
@@ -1115,9 +1123,14 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-            full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
-            return max(measured - sum(mem_samples) + full_estimate, 0)
+            measured += sum(
+                _extrapolate_full_graph_memory(
+                    samples, len(m._capture_descs.get(CUDAGraphMode.FULL, []))
+                )
+                - sum(samples)
+                for m, samples in zip(managers, mem_samples)
+            )
+            return max(measured, 0)
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
@@ -1132,8 +1145,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             for name in spec_manager_names:
                 setattr(speculator, name, None)
             # Drop local references before teardown detaches the runner's
-            # manager and flushes the allocator.
-            del manager
+            # managers and flushes the allocator.
+            del manager, managers
             _teardown_profiling_state(runner)
     finally:
         platform_cls._global_graph_pool = saved_global_pool
@@ -1184,8 +1197,9 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):
         del runner.kv_cache_config
-    # Dropping the manager releases the profiling graphs and throwaway pool.
+    # Dropping the managers releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
+    runner.invariant_cudagraph_manager = None
     # Release encoder graphs captured during profiling; the real
     # capture_model() re-captures them.
     if runner.model_state.supports_mm_inputs:

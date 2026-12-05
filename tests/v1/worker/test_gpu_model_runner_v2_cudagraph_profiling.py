@@ -64,6 +64,7 @@ def _make_profiling_runner(
     runner.cudagraph_manager = _FakeCudaGraphManager(
         needs_capture, num_full_descs, piecewise_only
     )
+    runner.invariant_cudagraph_manager = None
     runner.speculator = None
     runner.vllm_config = SimpleNamespace()
     runner.model_state = SimpleNamespace(
@@ -171,6 +172,39 @@ def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
         runner.cudagraph_manager._max_full_descs_to_capture
         == cgu._FULL_GRAPH_PROFILING_SAMPLES
     )
+
+
+def test_profile_cudagraph_memory_counts_invariant_graphs(monkeypatch):
+    """`--reproducible per-request` captures a second, batch-invariant graph
+    set; its FULL graphs are sampled and extrapolated like the default set's,
+    so the KV cache leaves room for both."""
+    _patch_module(monkeypatch)
+    gib = 1 << 30
+    runner = _make_profiling_runner(CUDAGraphMode.FULL, num_full_descs=3)
+    invariant = _FakeCudaGraphManager(needs_capture=True, num_full_descs=3)
+    runner.invariant_cudagraph_manager = invariant
+
+    def _capture_model(*, profile_only: bool = False) -> int:
+        assert profile_only
+        runner.events.append("capture")
+        # Simulate each manager's per-FULL-graph memory sampling.
+        for manager, samples in (
+            (runner.cudagraph_manager, [100 * gib, 20 * gib]),
+            (invariant, [110 * gib, 30 * gib]),
+        ):
+            if manager._capture_mem_samples is not None:
+                manager._capture_mem_samples.extend(samples)
+        return 1000 * gib
+
+    runner.capture_model = _capture_model
+
+    result = cgu.profile_cudagraph_memory(runner)
+
+    sampled = (100 + 20) + (110 + 30)
+    extrapolated = (100 + 2 * 20) + (110 + 2 * 30)
+    assert result == (1000 - sampled + extrapolated) * gib
+    assert invariant.pool == THROWAWAY_POOL
+    assert invariant._max_full_descs_to_capture == cgu._FULL_GRAPH_PROFILING_SAMPLES
 
 
 @pytest.mark.parametrize(

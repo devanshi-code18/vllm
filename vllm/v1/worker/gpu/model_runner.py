@@ -1238,10 +1238,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
-                    self.kv_connector.reset_capture_state()
-
-                if capture_decoder and not profile_only:
                     capture_invariant_graphs(self, input_buffers)
+                    self.kv_connector.reset_capture_state()
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
@@ -2615,6 +2613,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector.close()
         set_offloader(None)
         self.cudagraph_manager = None
+        self.invariant_cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):
