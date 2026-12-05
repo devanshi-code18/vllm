@@ -1014,12 +1014,14 @@ def test_online_fp8_moe_logprobs_bitwise_bs1_vs_bsN():
 
 @pytest.mark.skipif(
     not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
-    reason="FA3 drops covered sliding windows only on CUDA Hopper",
+    reason="checks Hopper's FA3 full layers next to TRITON_ATTN window layers",
 )
 @pytest.mark.timeout(600)
 def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
     """A sliding-window request must decode the same bits alone (FULL CUDA
-    graphs) and next to other requests' prefill chunks (eager), see #65587."""
+    graphs) and next to other requests' prefill chunks (eager), see #65587. On
+    Hopper, batch invariance runs the full-attention layers on FA3 and the window
+    layers on TRITON_ATTN (#70717)."""
     model = "google/gemma-2-2b-it"
     window = get_config(model, trust_remote_code=False).sliding_window
     max_model_len = 2 * window
@@ -1041,7 +1043,6 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
     )
     llm = LLM(
         model=model,
-        attention_config={"backend": "FLASH_ATTN"},
         compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"},
         max_model_len=max_model_len,
         max_num_batched_tokens=256,

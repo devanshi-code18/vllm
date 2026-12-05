@@ -506,6 +506,28 @@ class FlashAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def batch_invariance_unsupported_reason(
+        cls,
+        head_size: int,
+        has_sliding_window: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        # FA3's windowed prefill bits depend on where the chunk starts, so
+        # chunked-prefill splits and prefix-cache hits change them.
+        if (
+            has_sliding_window
+            and device_capability.major == 9
+            and get_flash_attn_version(head_size=head_size) == 3
+        ):
+            return (
+                "FA3 sliding-window layers are not batch invariant (vLLM issue "
+                "#70717); use automatic selection or backend_per_kind "
+                '{"sliding_window": "TRITON_ATTN"}, or flash_attn_version=2 for '
+                "models without attention sinks"
+            )
+        return None
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return True
 

@@ -34,19 +34,21 @@ class HitMissMismatch(AssertionError):
     """The hit and the miss returned different bits."""
 
 
-def _engines() -> list[tuple[str, str, int | None]]:
-    """(model, backend, flash_attn_version) for each batch-invariant backend."""
+def _engines() -> list[tuple[str, str | None, int | None]]:
+    """(model, backend, flash_attn_version) for each batch-invariant backend;
+    backend None is automatic selection."""
     swa_backends = [b for b in ("FLASH_ATTN", "TRITON_ATTN") if b in BACKENDS]
     swa_models = [GRANITE_SWA]
     if current_platform.is_cuda() and current_platform.has_device_capability(90):
         swa_models.append(GPT_OSS)
     # Under batch invariance FLASH_ATTN runs FA3 on Hopper and FA2 elsewhere
-    # (FA4 falls back). FA2 has no sinks, so the sliding-window models need FA3.
-    engines: list[tuple[str, str, int | None]] = [
+    # (FA4 falls back). FA2 has no sinks, so the sliding-window models need FA3,
+    # which declines their window layers: selection runs those on TRITON_ATTN.
+    engines: list[tuple[str, str | None, int | None]] = [
         (TEST_MODEL, b, None) for b in BACKENDS
     ]
     engines += [
-        (m, b, None)
+        (m, None if b == "FLASH_ATTN" else b, None)
         for m in swa_models
         for b in swa_backends
         if IS_HOPPER or b != "FLASH_ATTN"
@@ -56,25 +58,10 @@ def _engines() -> list[tuple[str, str, int | None]]:
     return engines
 
 
-def _known_failure(
-    model: str, backend: str, flash_attn_version: int | None, chunked: bool
-):
-    # FA3 sliding-window prefill bits depend on where the chunk starts. Granite's
-    # whole-prompt hits start on an FA3 query-tile boundary, so only chunks move it.
-    if (
-        IS_HOPPER
-        and backend == "FLASH_ATTN"
-        and flash_attn_version is None
-        and (model == GPT_OSS or (model == GRANITE_SWA and chunked))
-    ):
-        return "https://github.com/vllm-project/vllm/issues/70717"
-    return None
-
-
 ENGINES = [
     pytest.param(
         (model, backend, version, chunked),
-        id=f"{model.split('/')[-1]}-{backend}{'-fa2' if version else ''}-"
+        id=f"{model.split('/')[-1]}-{backend or 'auto'}{'-fa2' if version else ''}-"
         f"{'chunked' if chunked else 'whole'}",
     )
     for model, backend, version in _engines()
@@ -99,12 +86,14 @@ def _engine_state(worker) -> dict:
 @pytest.fixture(scope="module", params=ENGINES)
 def engine(request):
     model, backend, version, chunked = request.param
-    attention_config: dict = {"backend": backend}
+    attention_config: dict = {"backend": backend} if backend else {}
     if version is not None:
         attention_config["flash_attn_version"] = version
     backends = [backend]
     if backend == "FLASH_ATTN":
         backends = [f"FLASH_ATTN-fa{version or (3 if IS_HOPPER else 2)}"]
+    elif backend is None:
+        backends = ["FLASH_ATTN-fa3", "TRITON_ATTN"]
     expected = {"batch_invariant": True, "backends": backends}
     # conftest's autouse fixture is function-scoped, so it runs only after this
     # engine is built. collective_rpc needs insecure serialization for callables.
@@ -164,11 +153,7 @@ def test_prefix_cache_hit_matches_miss(engine, case, request):
     batched: the prefix is cached inside one batch and hit inside another,
         next to other prefills and decodes.
     """
-    llm, (model, backend, version, chunked) = engine
-    if issue := _known_failure(model, backend, version, chunked):
-        request.applymarker(
-            pytest.mark.xfail(raises=HitMissMismatch, strict=True, reason=issue)
-        )
+    llm, _ = engine
     block = llm.llm_engine.vllm_config.cache_config.block_size
     rng = random.Random(f"{os.getenv('VLLM_TEST_SEED', '12345')}-{case}")
 
