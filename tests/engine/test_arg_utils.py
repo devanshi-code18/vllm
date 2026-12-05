@@ -1253,11 +1253,13 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
 
 
-def test_reproducible_per_request_refuses_prefix_caching():
+def test_reproducible_per_request_refuses_lora():
     """`--reproducible per-request` refuses to start with a feature it cannot
     keep batch-invariant yet instead of serving reproducible requests wrong."""
-    args = EngineArgs(model="facebook/opt-125m", reproducible="per-request")
-    with pytest.raises(ValueError, match="does not support .*prefix caching"):
+    args = EngineArgs(
+        model="facebook/opt-125m", reproducible="per-request", enable_lora=True
+    )
+    with pytest.raises(ValueError, match="does not support .*LoRA"):
         args.create_engine_config()
 
 

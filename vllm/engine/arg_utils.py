@@ -3413,7 +3413,6 @@ def _check_per_request_reproducible(config: VllmConfig) -> None:
         or compilation.backend != "inductor",
         "speculative decoding": config.speculative_config is not None,
         "LoRA": config.lora_config is not None,
-        "prefix caching": config.cache_config.enable_prefix_caching,
         "a quantized KV cache": is_quantized_kv_cache(config.cache_config.cache_dtype),
         "quantized weights": model.quantization is not None,
         "mixture-of-experts models": model.is_moe,

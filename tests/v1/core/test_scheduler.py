@@ -11210,3 +11210,30 @@ def test_reproducible_request_marks_step_batch_invariant():
 
     scheduler.add_request(request("reproducible", reproducible=True))
     assert scheduler.schedule().batch_invariant
+
+
+def test_reproducible_request_skips_default_prefix_blocks():
+    """A reproducible request never hits prefix blocks a default step wrote,
+    and still shares blocks with other reproducible requests."""
+    scheduler = create_scheduler(enable_prefix_caching=True, reproducible="per-request")
+
+    def schedule(*reqs: tuple[str, bool]) -> dict[str, int]:
+        for req_id, reproducible in reqs:
+            params = SamplingParams(max_tokens=4, reproducible=reproducible)
+            (req,) = create_requests(
+                1,
+                num_tokens=64,
+                same_prompt=True,
+                req_ids=[req_id],
+                sampling_params=params,
+            )
+            scheduler.add_request(req)
+        output = scheduler.schedule()
+        return {r.req_id: r.num_computed_tokens for r in output.scheduled_new_reqs}
+
+    assert schedule(("default", False)) == {"default": 0}
+    assert schedule(("reproducible", True)) == {"reproducible": 0}
+    assert schedule(("default_2", False), ("reproducible_2", True)) == {
+        "default_2": 48,
+        "reproducible_2": 48,
+    }

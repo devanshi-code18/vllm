@@ -138,8 +138,7 @@ session. Requests without `reproducible` are unchanged.
 `--reproducible per-request`, only requests that ask for it do:
 
 ```bash
-vllm serve Qwen/Qwen3-8B --reproducible per-request --attention-backend FLASH_ATTN \
-    --no-enable-prefix-caching
+vllm serve Qwen/Qwen3-8B --reproducible per-request --attention-backend FLASH_ATTN
 ```
 
 ```python
@@ -168,7 +167,8 @@ attention backend, which must support batch invariance: where the default one
 does not (on B200, `FLASHINFER`), the server refuses to start until
 `--attention-backend` names one that does, such as `FLASH_ATTN`, since default
 traffic then runs it too. A reproducible request gets the same bits alone as in
-any batch. Its bits can differ from `VLLM_BATCH_INVARIANT=1`'s where global mode
+any batch, and shares prefix-cache blocks only with other
+reproducible requests. Its bits can differ from `VLLM_BATCH_INVARIANT=1`'s where global mode
 runs `torch.compile` (models outside the tuned batch-invariant matmul tables).
 
 `--reproducible` takes:
@@ -176,7 +176,7 @@ runs `torch.compile` (models outside the tuned batch-invariant matmul tables).
 - `off` (default): requests with `reproducible=True` are rejected.
 - `per-request`: as above, on CUDA with `FLASH_ATTN` or `TRITON_ATTN`, and
   default steps compiled by Inductor (not `--enforce-eager`). Not yet supported
-  with prefix caching, tensor, pipeline, data or context parallelism, micro-batching,
+  with tensor, pipeline, data or context parallelism, micro-batching,
   speculative decoding, LoRA, quantized weights or KV cache, mixture-of-experts,
   multimodal, hybrid or attention-free models, KV or encoder cache transfer, or
   auxiliary outputs, nor on FA4 GPUs (B200) with attention sinks or masks FA2
