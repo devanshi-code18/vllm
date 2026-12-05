@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 
-import vllm.envs as envs
 from vllm import SamplingParams
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -19,10 +18,14 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 
 @pytest.fixture(scope="module")
-def input_processor() -> InputProcessor:
-    vllm_config = EngineArgs(
+def vllm_config():
+    return EngineArgs(
         model="facebook/opt-125m", skip_tokenizer_init=True
     ).create_engine_config()
+
+
+def make_processor(vllm_config, reproducible: str) -> InputProcessor:
+    vllm_config.scheduler_config.reproducible = reproducible
     return InputProcessor(vllm_config)
 
 
@@ -32,10 +35,10 @@ def process(input_processor: InputProcessor, params: SamplingParams):
     )
 
 
-def test_reproducible_rejected_without_batch_invariance(input_processor, monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+def test_reproducible_rejected_without_reproducible_mode(vllm_config):
+    input_processor = make_processor(vllm_config, "off")
     process(input_processor, SamplingParams(temperature=0.0, max_tokens=4))
-    with pytest.raises(VLLMValidationError, match="VLLM_BATCH_INVARIANT") as exc:
+    with pytest.raises(VLLMValidationError, match="--reproducible") as exc:
         process(
             input_processor,
             SamplingParams(temperature=0.0, max_tokens=4, reproducible=True),
@@ -43,8 +46,9 @@ def test_reproducible_rejected_without_batch_invariance(input_processor, monkeyp
     assert exc.value.parameter == "reproducible"
 
 
-def test_reproducible_sampling_requires_seed(input_processor, monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+@pytest.mark.parametrize("reproducible", ["per-request", "all"])
+def test_reproducible_sampling_requires_seed(vllm_config, reproducible):
+    input_processor = make_processor(vllm_config, reproducible)
     request = process(
         input_processor,
         SamplingParams(temperature=0.0, max_tokens=4, reproducible=True),
@@ -62,10 +66,10 @@ def test_reproducible_sampling_requires_seed(input_processor, monkeypatch):
     assert exc.value.parameter == "seed"
 
 
-def test_reproducible_sampling_rejects_top_p_and_top_k(input_processor, monkeypatch):
+def test_reproducible_sampling_rejects_top_p_and_top_k(vllm_config):
     """The top-k/top-p kernel splits its work by batch size, so a sampled
     reproducible request may not filter with it; greedy requests clear both."""
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    input_processor = make_processor(vllm_config, "per-request")
     process(
         input_processor,
         SamplingParams(temperature=0.0, top_p=0.9, top_k=20, reproducible=True),
@@ -77,6 +81,21 @@ def test_reproducible_sampling_rejects_top_p_and_top_k(input_processor, monkeypa
         with pytest.raises(VLLMValidationError, match="top_p or top_k") as exc:
             process(input_processor, params)
         assert exc.value.parameter == name
+
+
+def test_reproducible_rejected_with_streaming_input(vllm_config):
+    """A later chunk of a streaming-input session could change the request's
+    kernels and cache keys, so reproducible sessions are rejected."""
+    params = SamplingParams(temperature=0.0, max_tokens=4, reproducible=True)
+    with pytest.raises(VLLMValidationError, match="streaming input") as exc:
+        make_processor(vllm_config, "per-request").process_inputs(
+            "req",
+            TokensPrompt(prompt_token_ids=[1, 2, 3]),
+            params,
+            ("generate",),
+            resumable=True,
+        )
+    assert exc.value.parameter == "reproducible"
 
 
 @pytest.mark.parametrize("request_cls", [CompletionRequest, ChatCompletionRequest])

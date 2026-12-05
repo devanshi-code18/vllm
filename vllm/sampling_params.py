@@ -464,8 +464,8 @@ class SamplingParams(
     # Batch invariance.
     reproducible: bool = False
     """Require output bits that do not depend on the other requests batched
-    with this one. Rejected unless the server runs batch-invariant
-    (`VLLM_BATCH_INVARIANT=1`); sampling with temperature > 0 also requires
+    with this one. Rejected unless the server runs `--reproducible
+    per-request` or `all`; sampling with temperature > 0 also requires
     `seed`."""
 
     @staticmethod

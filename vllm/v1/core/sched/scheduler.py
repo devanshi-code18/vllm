@@ -117,6 +117,9 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
+        self.per_request_reproducible = (
+            self.scheduler_config.reproducible == "per-request"
+        )
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
@@ -1890,6 +1893,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            batch_invariant=self._step_is_batch_invariant(num_scheduled_tokens),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3560,6 +3564,17 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+
+    def _step_is_batch_invariant(self, num_scheduled_tokens: dict[str, int]) -> bool:
+        """`--reproducible per-request`: one reproducible request makes the
+        whole step batch-invariant."""
+        if not self.per_request_reproducible:
+            return False
+        return any(
+            (params := self.requests[req_id].sampling_params) is not None
+            and params.reproducible
+            for req_id in num_scheduled_tokens
+        )
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int

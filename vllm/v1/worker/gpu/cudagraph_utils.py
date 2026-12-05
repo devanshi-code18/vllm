@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import itertools
+import time
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
@@ -35,8 +36,13 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
+from vllm.model_executor.determinism.batch_invariant import set_batch_invariant_step
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
@@ -1195,3 +1201,81 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
     torch.accelerator.empty_cache()
+
+
+def make_invariant_cudagraph_manager(
+    runner: "GPUModelRunner", cudagraph_mode: CUDAGraphMode
+) -> ModelCudaGraphManager | None:
+    """Graphs for `--reproducible per-request` batch-invariant steps, or None to
+    run them eagerly.
+
+    The same descriptors as the default graphs, but captured from the
+    uncompiled model with batch-invariant kernels; piecewise graphs use
+    breakable CUDA graphs (no torch.compile).
+    """
+    if cudagraph_mode == CUDAGraphMode.NONE:
+        return None
+    manager = ModelCudaGraphManager(
+        runner.vllm_config,
+        runner.device,
+        cudagraph_mode,
+        decode_query_lens=runner.vllm_config.get_decode_cudagraph_query_lens(
+            runner.decode_query_len
+        ),
+    )
+    manager.use_breakable_cg = cudagraph_mode.has_piecewise_cudagraphs()
+    return manager
+
+
+def capture_invariant_graphs(
+    runner: "GPUModelRunner", input_buffers: InputBuffers
+) -> None:
+    manager = runner.invariant_cudagraph_manager
+    if manager is None or not manager.needs_capture():
+        return
+    start_time = time.perf_counter()
+    torch.accelerator.empty_cache()
+    start_free = torch.accelerator.get_memory_info()[0]
+    set_batch_invariant_step(True)
+    try:
+        manager.capture(
+            _UncompiledModel(runner.model),
+            runner.model_state,
+            input_buffers,
+            runner.intermediate_tensors,
+            runner.block_tables,
+            runner.attn_groups,
+            runner.kv_cache_config,
+            pcp_manager=runner.pcp_manager,
+            use_aux_hidden_state_outputs=runner.use_aux_hidden_state_outputs,
+            progress_bar_desc="Capturing batch-invariant CUDA graphs",
+            pp_handler=runner.pp_handler,
+        )
+    finally:
+        set_batch_invariant_step(False)
+    torch.accelerator.empty_cache()
+    size = start_free - torch.accelerator.get_memory_info()[0]
+    logger.info(
+        "Invariant graph capturing finished in %.1f secs, took %.2f GiB",
+        time.perf_counter() - start_time,
+        size / (1 << 30),
+    )
+
+
+class _UncompiledModel:
+    """Calls the model with its torch.compile'd submodules bypassed."""
+
+    def __init__(self, model: nn.Module):
+        self.model = model
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.model, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        ctx = get_forward_context()
+        skip_compiled = ctx.skip_compiled
+        ctx.skip_compiled = True
+        try:
+            return self.model(*args, **kwargs)
+        finally:
+            ctx.skip_compiled = skip_compiled

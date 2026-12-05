@@ -114,7 +114,7 @@ from vllm.config.parallel import (
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
 )
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import ReproducibleMode, SchedulerPolicy
 from vllm.config.utils import get_field, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
@@ -850,6 +850,7 @@ class EngineArgs:
 
     async_scheduling: bool | None = SchedulerConfig.async_scheduling
     async_scheduling_depth: int = SchedulerConfig.async_scheduling_depth
+    reproducible: ReproducibleMode = SchedulerConfig.reproducible
 
     stream_interval: int = SchedulerConfig.stream_interval
 
@@ -1888,6 +1889,9 @@ class EngineArgs:
             "--async-scheduling-depth", **scheduler_kwargs["async_scheduling_depth"]
         )
         scheduler_group.add_argument(
+            "--reproducible", **scheduler_kwargs["reproducible"]
+        )
+        scheduler_group.add_argument(
             "--stream-interval", **scheduler_kwargs["stream_interval"]
         )
 
@@ -2333,6 +2337,15 @@ class EngineArgs:
         """
         logging_config = self.create_logging_config()
         configure_logging_if_needed(logging_config)
+
+        if envs.VLLM_BATCH_INVARIANT:
+            self.reproducible = "all"
+        elif self.reproducible == "all":
+            # Code reads VLLM_BATCH_INVARIANT at import time, before this runs.
+            raise ValueError(
+                "--reproducible all is VLLM_BATCH_INVARIANT=1; set it in the "
+                "environment at launch."
+            )
 
         current_platform.pre_register_and_update()
 
@@ -2782,6 +2795,7 @@ class EngineArgs:
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
             stream_interval=self.stream_interval,
+            reproducible=self.reproducible,
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:
@@ -3012,6 +3026,8 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        if self.reproducible == "per-request":
+            _check_per_request_reproducible(config)
 
         return config
 
@@ -3375,3 +3391,41 @@ def _raise_unsupported_error(feature_name: str):
         f"remove {feature_name} from your config."
     )
     raise NotImplementedError(msg)
+
+
+def _check_per_request_reproducible(config: VllmConfig) -> None:
+    """Refuse what `--reproducible per-request` cannot keep batch-invariant."""
+    from vllm.config.compilation import CompilationMode
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+    parallel, model = config.parallel_config, config.model_config
+    compilation = config.compilation_config
+    unsupported = {
+        "tensor parallelism": parallel.tensor_parallel_size > 1,
+        "pipeline parallelism": parallel.pipeline_parallel_size > 1,
+        "data parallelism": parallel.data_parallel_size > 1,
+        "context parallelism": parallel.prefill_context_parallel_size > 1
+        or parallel.decode_context_parallel_size > 1,
+        "micro-batching": parallel.use_ubatching,
+        # The C++ kernels' batch-invariant launch is primed process-wide;
+        # only default steps that Inductor compiles never call them.
+        "default steps without Inductor": compilation.mode == CompilationMode.NONE
+        or compilation.backend != "inductor",
+        "speculative decoding": config.speculative_config is not None,
+        "LoRA": config.lora_config is not None,
+        "prefix caching": config.cache_config.enable_prefix_caching,
+        "a quantized KV cache": is_quantized_kv_cache(config.cache_config.cache_dtype),
+        "quantized weights": model.quantization is not None,
+        "mixture-of-experts models": model.is_moe,
+        "multimodal models": model.is_multimodal_model,
+        "hybrid or attention-free models": model.is_hybrid or model.is_attention_free,
+        "KV or encoder cache transfer": config.kv_transfer_config is not None
+        or config.ec_transfer_config is not None,
+        "auxiliary outputs": config.aux_output_config.enabled,
+        f"platform {current_platform.device_name}": not current_platform.is_cuda(),
+    }
+    if names := [name for name, refused in unsupported.items() if refused]:
+        raise ValueError(
+            f"--reproducible per-request does not support {', '.join(names)} "
+            "yet; use --reproducible all."
+        )

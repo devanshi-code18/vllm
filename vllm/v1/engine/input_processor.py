@@ -412,6 +412,12 @@ class InputProcessor:
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
+        if resumable and isinstance(params, SamplingParams) and params.reproducible:
+            # A later chunk could change the request's kernels and cache keys.
+            raise VLLMValidationError(
+                "reproducible=True is not supported with streaming input.",
+                parameter="reproducible",
+            )
 
         parallel_config = self.vllm_config.parallel_config
         dp_size = parallel_config.data_parallel_size
@@ -614,10 +620,10 @@ class InputProcessor:
         )
 
     def _validate_reproducible(self, params: SamplingParams) -> None:
-        if not envs.VLLM_BATCH_INVARIANT:
+        if self.scheduler_config.reproducible == "off":
             raise VLLMValidationError(
-                "reproducible=True requires a batch-invariant server "
-                "(VLLM_BATCH_INVARIANT=1).",
+                "reproducible=True requires the server to run with "
+                "--reproducible per-request or --reproducible all.",
                 parameter="reproducible",
             )
         if params.sampling_type == SamplingType.RANDOM:

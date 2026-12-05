@@ -248,6 +248,14 @@ def init_attn_backend(
                     "VLLM batch_invariant mode is not supported for "
                     f"{attn_backend.get_name()}."
                 )
+            # Other backends read VLLM_BATCH_INVARIANT, not the step flag.
+            if vllm_config.scheduler_config.reproducible == "per-request" and (
+                attn_backend.get_name() not in ("FLASH_ATTN", "TRITON_ATTN")
+            ):
+                raise RuntimeError(
+                    "--reproducible per-request supports only FLASH_ATTN and "
+                    f"TRITON_ATTN, not {attn_backend.get_name()}."
+                )
             if layer_name in fast_prefill_eligible_layers:
                 attn_backend = create_fast_prefill_custom_backend(
                     "FastPrefill", attn_backend

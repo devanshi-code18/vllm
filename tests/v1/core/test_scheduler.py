@@ -11193,3 +11193,20 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_reproducible_request_marks_step_batch_invariant():
+    """With `--reproducible per-request`, only a step that schedules a
+    reproducible request is batch-invariant."""
+    scheduler = create_scheduler(reproducible="per-request")
+
+    def request(req_id: str, reproducible: bool) -> Request:
+        params = SamplingParams(max_tokens=4, reproducible=reproducible)
+        (req,) = create_requests(1, req_ids=[req_id], sampling_params=params)
+        return req
+
+    scheduler.add_request(request("default", reproducible=False))
+    assert not scheduler.schedule().batch_invariant
+
+    scheduler.add_request(request("reproducible", reproducible=True))
+    assert scheduler.schedule().batch_invariant

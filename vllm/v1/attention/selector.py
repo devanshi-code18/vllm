@@ -198,14 +198,31 @@ def get_attn_backend(
 
     # The KV cache layout is resolved across all of the model's backends at once
     # in the engine core; a single selection cannot see its peers.
-    return _cached_get_attn_backend(
+    run_kv_cache_dtype = cache_config.cache_dtype if cache_config is not None else None
+    selected = _cached_get_attn_backend(
         backend=backend,
         attn_selector_config=attn_selector_config,
         num_heads=num_heads,
-        _run_kv_cache_dtype=(
-            cache_config.cache_dtype if cache_config is not None else None
-        ),
+        _run_kv_cache_dtype=run_kv_cache_dtype,
     )
+    if backend is None and vllm_config.scheduler_config.reproducible == "per-request":
+        # Default traffic runs this backend too, so it must not change unasked.
+        default = _cached_get_attn_backend(
+            backend=None,
+            attn_selector_config=attn_selector_config._replace(
+                use_batch_invariant=False
+            ),
+            num_heads=num_heads,
+            _run_kv_cache_dtype=run_kv_cache_dtype,
+        )
+        if default is not selected:
+            raise ValueError(
+                f"--reproducible per-request would run default traffic on "
+                f"{selected.get_name()} instead of {default.get_name()}, which "
+                f"does not support batch invariance; pass --attention-backend "
+                f"{selected.get_name()} to accept that."
+            )
+    return selected
 
 
 @cache

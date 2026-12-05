@@ -1666,9 +1666,14 @@ def override_envs_for_invariance():
         inductor_config.batch_invariant = True
 
 
-def init_batch_invariance():
+def init_batch_invariance(vllm_config: "VllmConfig | None" = None):
     # this will hit all the csrc overrides as well
     if envs.VLLM_BATCH_INVARIANT:
         resolve_tuned_matmul_configs()
         override_envs_for_invariance()
         enable_batch_invariant_mode()
+    elif (
+        vllm_config is not None
+        and vllm_config.scheduler_config.reproducible == "per-request"
+    ):
+        init_per_request_batch_invariance(vllm_config)

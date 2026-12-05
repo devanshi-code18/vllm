@@ -18,6 +18,7 @@ logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
+ReproducibleMode = Literal["off", "per-request", "all"]
 
 
 @config
@@ -316,6 +317,16 @@ class SchedulerConfig:
     while a larger value (e.g., 10) reduces host overhead and may increase throughput
     by batching multiple tokens before sending."""
 
+    reproducible: ReproducibleMode = "off"
+    """Which requests get batch-invariant (reproducible) outputs:
+
+    - "off": none; requests asking for `reproducible=True` are rejected.
+    - "per-request": only steps that schedule a request with
+      `reproducible=True` run batch-invariant kernels; other steps keep
+      torch.compile and CUDA graphs.
+    - "all": every request, same as `VLLM_BATCH_INVARIANT=1`, which must be set
+      at launch."""
+
     @staticmethod
     def default_factory(**kwargs):
         """Create a `SchedulerConfig` with default values for its `InitVar`s."""
@@ -393,6 +404,7 @@ class SchedulerConfig:
             "prefill_hold_max_wait",
             "async_scheduling",
             "stream_interval",
+            "reproducible",
         }
         return get_compile_factors(self, ignored_factors)
 

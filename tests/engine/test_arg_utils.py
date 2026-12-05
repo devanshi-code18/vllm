@@ -1251,3 +1251,20 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+def test_reproducible_per_request_refuses_prefix_caching():
+    """`--reproducible per-request` refuses to start with a feature it cannot
+    keep batch-invariant yet instead of serving reproducible requests wrong."""
+    args = EngineArgs(model="facebook/opt-125m", reproducible="per-request")
+    with pytest.raises(ValueError, match="does not support .*prefix caching"):
+        args.create_engine_config()
+
+
+def test_reproducible_all_requires_env(monkeypatch):
+    """`--reproducible all` is `VLLM_BATCH_INVARIANT=1`, which code reads at
+    import time, so the flag alone refuses instead of half-enabling it."""
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    args = EngineArgs(model="facebook/opt-125m", reproducible="all")
+    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
+        args.create_engine_config()
