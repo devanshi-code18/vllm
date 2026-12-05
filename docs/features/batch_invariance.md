@@ -119,70 +119,11 @@ for output in outputs:
     print(f"Generated: {generated_text!r}\n")
 ```
 
-### Requiring Reproducibility per Request
+### Per-Request Reproducibility
 
-A request can set `reproducible=True` (`SamplingParams(reproducible=True)`, or
-`extra_body={"reproducible": True}` with the OpenAI client) to require batch
-invariance instead of assuming it. A server without `--reproducible
-per-request` or `VLLM_BATCH_INVARIANT=1` (`--reproducible all`) rejects such a
-request with a 400 instead of answering without the guarantee. Any server also
-rejects it when it samples (`temperature > 0`, including a temperature taken
-from the model's generation config) without a `seed` or with `top_p < 1` or
-`top_k > 0`, including values from the generation config (the top-k/top-p
-kernel is not batch-invariant yet), uses beam search, or is a streaming-input
-session. Requests without `reproducible` are unchanged.
-
-### Per-Request Mode
-
-`VLLM_BATCH_INVARIANT=1` makes every request pay for batch invariance. With
-`--reproducible per-request`, only requests that ask for it do:
-
-```bash
-vllm serve Qwen/Qwen3-8B --reproducible per-request --attention-backend FLASH_ATTN
-```
-
-```python
-from openai import OpenAI
-
-client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
-response = client.completions.create(
-    model="Qwen/Qwen3-8B",
-    prompt="The future of AI is",
-    max_tokens=100,
-    temperature=0.7,
-    top_p=1.0,
-    seed=42,
-    extra_body={"reproducible": True, "top_k": 0},
-)
-```
-
-Offline, pass `reproducible="per-request"` to `LLM` and set
-`reproducible=True` in `SamplingParams`.
-
-A step that schedules at least one reproducible request runs every request in
-it with the batch-invariant kernels, without `torch.compile`, on a second set of
-CUDA graphs captured at startup. Steps without reproducible requests keep
-`torch.compile`, CUDA graphs and the default kernels. Both kinds of step use one
-attention backend, which must support batch invariance: where the default one
-does not (on B200, `FLASHINFER`), the server refuses to start until
-`--attention-backend` names one that does, such as `FLASH_ATTN`, since default
-traffic then runs it too. A reproducible request gets the same bits alone as in
-any batch, and shares prefix-cache blocks only with other
-reproducible requests. Its bits can differ from `VLLM_BATCH_INVARIANT=1`'s where global mode
-runs `torch.compile` (models outside the tuned batch-invariant matmul tables).
-
-`--reproducible` takes:
-
-- `off` (default): requests with `reproducible=True` are rejected.
-- `per-request`: as above, on CUDA with `FLASH_ATTN` or `TRITON_ATTN`, and
-  default steps compiled by Inductor (not `--enforce-eager`). Not yet supported
-  with tensor, pipeline, data or context parallelism, micro-batching,
-  speculative decoding, LoRA, quantized weights or KV cache, mixture-of-experts,
-  multimodal, hybrid or attention-free models, KV or encoder cache transfer, or
-  auxiliary outputs, nor on FA4 GPUs (B200) with attention sinks or masks FA2
-  lacks; the server refuses to start with any of them.
-- `all`: every request, the same as `VLLM_BATCH_INVARIANT=1`, which must be set
-  at launch.
+To run the batch-invariant kernels only on steps that carry a request asking
+for them (`reproducible=True`), run the server with `--reproducible
+per-request`; see [Reproducible Requests](reproducible_requests.md).
 
 ## Tested Models
 

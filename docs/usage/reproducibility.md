@@ -5,7 +5,8 @@ reproducible results:
 
 - In offline mode, you can either set `VLLM_ENABLE_V1_MULTIPROCESSING=0` which makes scheduling deterministic,
   or enable [batch invariance](../features/batch_invariance.md) to make the outputs insensitive to scheduling.
-- In online mode, you can only enable [batch invariance](../features/batch_invariance.md).
+- In online mode, you can only enable [batch invariance](../features/batch_invariance.md),
+  for every request or only for [requests that ask for it](../features/reproducible_requests.md).
 
 Example: [examples/rl/batch_invariance/reproducibility_offline.py](../../examples/rl/batch_invariance/reproducibility_offline.py)
 
