@@ -1035,20 +1035,26 @@ def _rms_norm_kernel(
     input_ptr,
     weight_ptr,
     output_ptr,
-    input_row_stride,
-    output_row_stride,
+    input_token_stride,
+    input_head_stride,
+    n_heads,
     n_cols,
     eps,
     BLOCK_SIZE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
 ):
-    """Compute RMS normalization along the last dimension of a 2D tensor.
+    """Compute RMS normalization along the last dimension of a
+    [tokens, heads, cols] tensor with unit column stride.
     RMS Norm: y = x / sqrt(mean(x^2) + eps) * weight
-    Each block handles one row of the input tensor.
+    Each block handles one (token, head) row of the input tensor.
     """
     row_idx = tl.program_id(0).to(tl.int64)
-    row_start_ptr = input_ptr + row_idx * input_row_stride
-    output_row_start_ptr = output_ptr + row_idx * output_row_stride
+    row_start_ptr = (
+        input_ptr
+        + (row_idx // n_heads) * input_token_stride
+        + (row_idx % n_heads) * input_head_stride
+    )
+    output_row_start_ptr = output_ptr + row_idx * n_cols
 
     # Step 1: Compute sum of squares in float32 to avoid overflow
     sum_sq = tl.zeros([1], dtype=tl.float32)
@@ -1119,22 +1125,26 @@ def rms_norm_batch_invariant(
         )
         weight = weight.contiguous()
 
-    # Flatten all dimensions except the last one
+    # Read [tokens, heads, cols] views (e.g. q/k heads sliced from a fused QKV
+    # output) through their strides instead of copying them to contiguous rows.
     original_shape = input.shape
-    input_2d = input.reshape(-1, input.shape[-1])
-    input_2d = input_2d.contiguous()
+    if input.dim() in (2, 3) and input.stride(-1) == 1:
+        input_3d = input if input.dim() == 3 else input.unsqueeze(1)
+    else:
+        input_3d = input.reshape(-1, 1, input.shape[-1]).contiguous()
 
-    n_rows, n_cols = input_2d.shape
+    n_tokens, n_heads, n_cols = input_3d.shape
 
-    output = torch.empty_like(input_2d)
+    output = torch.empty(input_3d.shape, dtype=input.dtype, device=input.device)
     BLOCK_SIZE = 1024
-    grid = (n_rows,)
+    grid = (n_tokens * n_heads,)
     _rms_norm_kernel[grid](
-        input_2d,
-        weight if weight is not None else input_2d,
+        input_3d,
+        weight if weight is not None else input_3d,
         output,
-        input_2d.stride(0),
-        output.stride(0),
+        input_3d.stride(0),
+        input_3d.stride(1),
+        n_heads,
         n_cols,
         eps,
         BLOCK_SIZE=BLOCK_SIZE,

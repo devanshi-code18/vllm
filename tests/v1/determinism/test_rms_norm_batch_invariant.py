@@ -344,6 +344,36 @@ def test_rms_norm_3d_input(
 
 
 @skip_if_not_cuda_alike
+# One token would make the sliced views contiguous.
+@pytest.mark.parametrize("num_tokens", [2, 32, 257])
+def test_rms_norm_strided_input_matches_contiguous(default_vllm_config, num_tokens):
+    """Strided inputs are normalized without a copy, with the bits of their
+    contiguous copies: q/k heads sliced from a fused QKV output (Qwen3's
+    q_norm/k_norm shapes), and 2D rows with a row stride."""
+    device = torch.device(DEVICE_TYPE)
+    num_heads, num_kv_heads, head_dim = 32, 8, 128
+    q_size, kv_size = num_heads * head_dim, num_kv_heads * head_dim
+    torch.manual_seed(0)
+    qkv = torch.randn(
+        num_tokens, q_size + 2 * kv_size, dtype=torch.bfloat16, device=device
+    )
+    q, k, _ = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    cases = [
+        (q.view(num_tokens, num_heads, head_dim), head_dim),
+        (k.view(num_tokens, num_kv_heads, head_dim), head_dim),
+        (q, q_size),
+    ]
+    for x, hidden in cases:
+        assert not x.is_contiguous()
+        weight = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+        out = rms_norm_batch_invariant(x, weight, eps=1e-6)
+        expected = rms_norm_batch_invariant(x.contiguous(), weight, eps=1e-6)
+        assert isinstance(out, torch.Tensor) and isinstance(expected, torch.Tensor)
+        assert out.is_contiguous() and out.shape == x.shape
+        assert torch.equal(out, expected)
+
+
+@skip_if_not_cuda_alike
 def test_rms_norm_numerical_stability(default_vllm_config):
     """Test RMS norm numerical stability with extreme values.
 
