@@ -136,6 +136,28 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
     assert torch.equal(single_output[0], batch_output[0])
 
 
+@skip_unsupported
+@pytest.mark.parametrize(
+    "n,k", [(24576, 4096), (4096, 12288), (6144, 4096), (4096, 4096), (151936, 4096)]
+)
+def test_blackwell_tuned_linear_batch_invariance(n, k):
+    """Qwen3-8B's Linear shapes on Blackwell: every row keeps its bits on both
+    sides of each M bucket boundary of its tuned config."""
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if _get_tuned_matmul_arch_family(capability) != "blackwell":
+        pytest.skip("Blackwell tuned configs")
+    shape_config = _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["blackwell"][(n, k)]
+    torch.manual_seed(0)
+    b = torch.randn((n, k), dtype=torch.bfloat16, device=DEVICE_TYPE).t()
+    a = torch.randn((2049, k), dtype=torch.bfloat16, device=DEVICE_TYPE)
+    batch_output = matmul_persistent(a, b)
+    for max_m, _ in shape_config.m_buckets:
+        for m in (max_m, max_m + 1):
+            assert torch.equal(matmul_persistent(a[:m], b), batch_output[:m]), m
+
+
 @pytest.fixture
 def batch_invariant_mode():
     # The overrides are process-global: remove them so later tests compare
