@@ -454,6 +454,11 @@ class MuseSparkMoE(nn.Module):
                 scope="global",
             )
         self.use_mega_moe = mega_backend and not online_experts
+        if self.use_mega_moe and envs.VLLM_TP_INVARIANT:
+            raise ValueError(
+                "VLLM_TP_INVARIANT: Muse Spark MegaMoE is not supported; use "
+                "unquantized BF16 experts (--moe-backend auto)"
+            )
         self.is_nvfp4_mega_moe = self.use_mega_moe and layer_is_nvfp4
 
         self.ep_size = get_ep_group().device_group.size()

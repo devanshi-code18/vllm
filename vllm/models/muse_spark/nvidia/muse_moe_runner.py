@@ -801,12 +801,20 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
     muse_post_expert_finalize: MusePostExpertFinalize
 
     def __init__(self, moe: FusedMoEConfig) -> None:
-        self.use_route_major = current_platform.is_device_capability_family(90)
+        if envs.VLLM_TP_INVARIANT and moe.moe_backend not in ("auto", "triton"):
+            raise ValueError(
+                "VLLM_TP_INVARIANT: Muse Spark BF16 MoE requires TritonExperts "
+                f"(--moe-backend auto or triton), got {moe.moe_backend!r}"
+            )
+        self.use_route_major = (
+            current_platform.is_device_capability_family(90) or envs.VLLM_TP_INVARIANT
+        )
         if self.use_route_major:
             _validate_route_major_deployment(moe)
             FusedMoEMethodBase.__init__(self, moe)
             self.unquantized_backend = UnquantizedMoeBackend.TRITON
             self.experts_cls = TritonExperts
+            self.supports_pre_processed_weights = True
             return
         super().__init__(moe)
         modular = uses_modular_all2all(moe)
@@ -1057,6 +1065,9 @@ class MuseMoERunner(MoERunner):
         return self._maybe_reduce_final_output(
             output, None, self._fused_output_is_reduced
         )
+
+    def _tp_ep_invariant_post_expert_norm(self) -> torch.nn.Module | None:
+        return self.post_expert_finalize._norm
 
     @property
     def _fused_output_is_reduced(self) -> bool:

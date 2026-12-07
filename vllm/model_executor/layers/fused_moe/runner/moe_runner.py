@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
@@ -20,7 +22,14 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.determinism.moe_tp_ep_invariant import (
+    tp_ep_invariant_triton_moe,
+    validate_moe_tp_ep_invariant_config,
+)
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     RoutedScaleMode,
@@ -303,6 +312,29 @@ class MoERunner(MoERunnerInterface):
 
         # Needed for string -> MoERunner layer lookup in custom ops.
         self.layer_name = layer_name
+        self._use_tp_ep_invariant = envs.VLLM_TP_INVARIANT
+        if self._use_tp_ep_invariant:
+            from vllm.model_executor.layers.fused_moe.expert_substitution import (
+                SubstitutedRoutedExperts,
+            )
+            from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+                ZeroExpertRouter,
+            )
+
+            validate_moe_tp_ep_invariant_config(
+                self.moe_config,
+                quant_method=self.routed_experts.quant_method,
+                params_dtype=self.routed_experts.params_dtype,
+                has_shared_experts=self._shared_experts is not None,
+                has_routed_output_transform=self.routed_output_transform is not None,
+                apply_router_weight_on_input=(
+                    self.routed_experts.apply_router_weight_on_input
+                ),
+                is_substituted_experts=isinstance(
+                    self.routed_experts, SubstitutedRoutedExperts
+                ),
+                is_zero_expert_router=isinstance(self.router, ZeroExpertRouter),
+            )
 
         self._forward_entry = self._select_forward()
 
@@ -443,9 +475,12 @@ class MoERunner(MoERunnerInterface):
                 fused_output *= self.routed_scaling_factor
         return shared_output, fused_output
 
+    def _tp_ep_invariant_post_expert_norm(self) -> torch.nn.Module | None:
+        return None
+
     @property
     def _fused_output_is_reduced(self) -> bool:
-        return (
+        return self._use_tp_ep_invariant or (
             self._quant_method.moe_kernel is not None
             and self._quant_method.moe_kernel.output_is_reduced()
         )
@@ -645,7 +680,39 @@ class MoERunner(MoERunnerInterface):
             shared_experts_input, SharedExpertsOrder.NO_OVERLAP
         )
 
-        if (
+        if self._use_tp_ep_invariant:
+            assert hidden_states_scale is None
+            topk_weights, topk_ids = self.router.select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=input_ids,
+            )
+            pc = self.moe_config.moe_parallel_config
+            act_cfg = (
+                ApplyMoEActivationConfig.from_configs(
+                    self.moe_config, self._quant_method.moe_quant_config
+                )
+                if self._quant_method.moe_quant_config is not None
+                else None
+            )
+            fused_out = tp_ep_invariant_triton_moe(
+                hidden_states,
+                self.routed_experts.w13_weight,
+                self.routed_experts.w2_weight,
+                topk_weights,
+                topk_ids,
+                topk_ids,
+                activation=self.routed_experts.activation,
+                activation_config=act_cfg,
+                global_num_experts=self.routed_experts.global_num_experts,
+                expert_map=self.routed_experts.expert_map,
+                moe_tp_size=pc.tp_size,
+                tp_group=get_tp_group().device_group if pc.tp_size > 1 else None,
+                ep_group=get_ep_group().device_group if pc.use_ep else None,
+                post_expert_norm=self._tp_ep_invariant_post_expert_norm(),
+            )
+        elif (
             self.routed_experts.quant_method.is_monolithic
             and self.moe_config.dp_size > 1
             and self.routed_experts.supports_precomputed_routing

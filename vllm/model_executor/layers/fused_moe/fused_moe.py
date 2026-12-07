@@ -1786,6 +1786,7 @@ def _prepare_expert_assignment(
     device_idx = topk_ids.device.index if topk_ids.device.index is not None else 0
     naive_block_assignment = (
         expert_map is None
+        and not envs.VLLM_TP_INVARIANT
         and not weights_host_resident
         and (num_tokens == 1 or not current_platform.is_integrated_gpu(device_idx))
         and num_tokens * top_k_num * 4 <= global_num_experts

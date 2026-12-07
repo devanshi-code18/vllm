@@ -21,6 +21,7 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.determinism.moe_tp_ep_invariant import canonicalize_zero
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -381,6 +382,7 @@ class VocabParallelEmbedding(PluggableLayer):
             weight_loader=self.weight_loader,
         )
         self.update_param_tp_status()
+        self._tp_invariant = envs.VLLM_TP_INVARIANT
 
     def _finalize_cpu_embedding(self) -> None:
         if current_platform.is_cpu() and isinstance(
@@ -545,7 +547,10 @@ class VocabParallelEmbedding(PluggableLayer):
     def forward(self, input_):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
         if self.tp_size == 1:
-            return self.quant_method.embedding(self, input_.long())
+            output = self.quant_method.embedding(self, input_.long())
+            if self._tp_invariant and output.is_floating_point():
+                return canonicalize_zero(output)
+            return output
 
         if self.use_fused_embedding:
             output_parallel = ops.vocab_parallel_embedding(
@@ -584,7 +589,10 @@ class VocabParallelEmbedding(PluggableLayer):
                 if self.parallel_group is not None
                 else tensor_model_parallel_all_reduce(output_parallel)
             )
-        return output_parallel.view(output_dtype)
+        output = output_parallel.view(output_dtype)
+        if self._tp_invariant and output.is_floating_point():
+            return canonicalize_zero(output)
+        return output
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings}"

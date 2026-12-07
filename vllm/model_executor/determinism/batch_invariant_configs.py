@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -1408,7 +1409,11 @@ def _get_matmul_config(
     return {
         "BLOCK_SIZE_M": m_config.block_m,
         "BLOCK_SIZE_N": m_config.block_n,
-        "BLOCK_SIZE_K": shape_config.block_k,
+        # Under VLLM_TP_INVARIANT, column-parallel N_local varies with TP size;
+        # pin BLOCK_SIZE_K to the default so K-reduction order never drifts.
+        "BLOCK_SIZE_K": (
+            default["BLOCK_SIZE_K"] if envs.VLLM_TP_INVARIANT else shape_config.block_k
+        ),
         "GROUP_SIZE_M": 8,
         "num_warps": m_config.num_warps,
         "num_stages": m_config.num_stages,
@@ -1472,6 +1477,10 @@ def get_batch_invariant_moe_config(
     dtype: str | None,
     block_shape: list[int] | None = None,
 ) -> dict[str, int]:
+    if envs.VLLM_TP_INVARIANT:
+        # Per-rank (E_local, N_local) changes with TP/EP layout; always use the
+        # layout-independent fixed config.
+        return dict(_BATCH_INVARIANT_MOE_DEFAULT_CONFIG)
     capability = (
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )

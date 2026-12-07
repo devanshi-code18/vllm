@@ -914,6 +914,11 @@ class VllmConfig:
             targets = getattr(quant_cfg, "targets", None)
         if linear is not None or targets:
             return False
+        if envs.VLLM_TP_INVARIANT:
+            # Avoid per-TP sharded shape lookups in the tuned matmul table
+            # flipping CompilationMode.NONE (vllm_c RMSNorm/RoPE) vs
+            # VLLM_COMPILE (Inductor native RMSNorm/RoPE) across TP sizes.
+            return True
         family = bi._get_tuned_matmul_arch_family(
             current_platform.get_device_capability()
         )
