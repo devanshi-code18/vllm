@@ -405,6 +405,9 @@ steps:
     - vllm/engine/
     - vllm/inputs/
     - vllm/lora/
+    - vllm/models/common/ops/sequence_parallel.py
+    - vllm/models/muse_spark/nvidia/
+    - vllm/models/qwen3_5/xpu/ops/ag_gemm.py
     - vllm/multimodal/
     - vllm/outputs.py
     - vllm/platforms/
@@ -432,6 +435,7 @@ steps:
     - pytest -v -s -m 'cpu_test' tests/v1/kv_connector/unit
     - pytest -v -s -m 'cpu_test' tests/v1/ec_connector/unit
     - pytest -v -s -m 'cpu_test' tests/v1/metrics
+    - pytest -v -s tests/v1/determinism/test_tp_fusion_bi_pins.py
     - pytest -v -s tests/watermarking
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"

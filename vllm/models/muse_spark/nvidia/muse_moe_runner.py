@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -202,7 +203,8 @@ class MusePostExpertFinalize:
         )
         self._tp_finalize_enabled = False
         if (
-            self.pre_norm_all_reduce
+            not envs.VLLM_BATCH_INVARIANT
+            and self.pre_norm_all_reduce
             and norm.hidden_size == 4096
             and moe_config.experts_per_token == 8
             and moe_config.in_dtype == torch.bfloat16
@@ -224,6 +226,8 @@ class MusePostExpertFinalize:
 
     def _create_all_reduce(self, moe_config: FusedMoEConfig):
         """Workspace to fuse the EP combine all-reduce into the finalize."""
+        if envs.VLLM_BATCH_INVARIANT:
+            return None
         pc = moe_config.moe_parallel_config
         norm = self._norm
         # Only the late all-reduce of replicated-token EP partials: TP partials
@@ -274,7 +278,11 @@ class MusePostExpertFinalize:
         norm = self._norm
 
         self.output_reduced = False
-        if self._all_reduce is not None and num_tokens <= self._all_reduce_max_tokens:
+        if (
+            self._all_reduce is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and num_tokens <= self._all_reduce_max_tokens
+        ):
             from flashinfer.comm.mnnvl_cutedsl_moe_finalize import (
                 moe_finalize_rmsnorm_allreduce,
                 supports_moe_finalize_rmsnorm_allreduce,
@@ -381,6 +389,7 @@ class MusePostExpertFinalize:
         norm = self._norm
         return (
             self._tp_finalize_enabled
+            and not envs.VLLM_BATCH_INVARIANT
             and num_tokens <= 8192
             and top_k == 8
             and rows.dtype == torch.bfloat16

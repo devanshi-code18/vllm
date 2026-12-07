@@ -333,3 +333,49 @@ def test_gemm_rs_ar(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
         )
     finally:
         cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="GEMM-RS/AR requires SM100",
+)
+def test_maybe_init_gemm_rs_ar_disabled_under_bi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """maybe_init_gemm_rs_ar returns False under BI without calling init_gemm_rs_ar."""
+    from types import SimpleNamespace
+
+    import vllm.envs as envs
+    from vllm.config import ParallelConfig, SchedulerConfig, VllmConfig
+    from vllm.model_executor.kernels.linear.cute_dsl import gemm_rs_ar
+
+    init_calls: list[int] = []
+
+    class _SentinelError(RuntimeError):
+        pass
+
+    def _probe_init(*args: object, **kwargs: object) -> None:
+        init_calls.append(1)
+        raise _SentinelError("reached init_gemm_rs_ar")
+
+    monkeypatch.setattr(gemm_rs_ar, "init_gemm_rs_ar", _probe_init)
+    cfg = VllmConfig(
+        parallel_config=ParallelConfig(tensor_parallel_size=2, nnodes=2),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=1024,
+            max_model_len=1024,
+            is_encoder_decoder=False,
+        ),
+    )
+    cfg.model_config = SimpleNamespace(dtype=torch.bfloat16)  # type: ignore[assignment]
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert gemm_rs_ar.maybe_init_gemm_rs_ar(cfg, N=8192, all_reduce=False) is False
+    assert init_calls == []
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    with pytest.raises(_SentinelError, match="reached init_gemm_rs_ar"):
+        gemm_rs_ar.maybe_init_gemm_rs_ar(cfg, N=8192, all_reduce=False)
+    assert init_calls == [1]

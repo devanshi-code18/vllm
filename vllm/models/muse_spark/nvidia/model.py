@@ -394,6 +394,11 @@ def norm_residual_then_norm(
 
 def is_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
     """Whether the residual stream is TP-sharded along the sequence."""
+    if envs.VLLM_BATCH_INVARIANT:
+        # Match deepseek_v32 / qwen3_5 / hy_v4: disable SP at init under BI so
+        # batch size cannot switch between all-reduce and RS+AG (and MegaMoE
+        # fails closed cleanly at init rather than resizing buffers).
+        return False
     pc = vllm_config.parallel_config
     if vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
         return False
@@ -818,6 +823,7 @@ class MuseSparkMoE(nn.Module):
         norm = self.pre_expert_norm
         return (
             self.is_nvfp4_mega_moe
+            and not envs.VLLM_BATCH_INVARIANT
             and self.pooler is not None
             and norm is not None
             and hidden_states.dtype == torch.bfloat16
@@ -1693,6 +1699,7 @@ class MuseSparkDecoderLayer(nn.Module):
     def _fuses_attn_all_reduce(self, num_tokens: int) -> bool:
         return (
             self.all_reduce_dual_norm is not None
+            and not envs.VLLM_BATCH_INVARIANT
             and num_tokens <= _FUSED_ATTN_ALL_REDUCE_MAX_TOKENS
             and _uses_flashinfer_dual_norm(
                 self.post_attn_norm,
@@ -1825,6 +1832,8 @@ class MuseSparkModel(LlamaModel):
 
     def _configure_attn_all_reduce(self) -> None:
         """Fuse the o_proj all-reduce into the attention -> FFN boundary."""
+        if envs.VLLM_BATCH_INVARIANT:
+            return
         layers = [
             layer
             for layer in islice(self.layers, self.start_layer, self.end_layer)

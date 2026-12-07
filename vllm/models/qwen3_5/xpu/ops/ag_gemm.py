@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -51,6 +52,8 @@ class BF16AgGemm(AgGemm):
         return (
             super().can_run(linear)
             and type(linear.quant_method) is UnquantizedLinearMethod
+            # Disable token-threshold fused symm-mem AG+matmul under BI.
+            and not envs.VLLM_BATCH_INVARIANT
             and _has_fused_all_gather_matmul()
         )
 

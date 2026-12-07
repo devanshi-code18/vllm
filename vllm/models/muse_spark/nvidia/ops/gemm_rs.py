@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
@@ -53,6 +54,8 @@ class MuseSparkGemmRs:
             and x.dtype == torch.bfloat16
             and x.device == self.kernel.device
             and x.is_contiguous()
+            # Disable token-threshold fused GEMM+RS under BI.
+            and not envs.VLLM_BATCH_INVARIANT
         )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -63,6 +66,9 @@ def maybe_create_gemm_rs(
     vllm_config: VllmConfig, projections: list[LinearBase]
 ) -> MuseSparkGemmRs | None:
     """Collectively create a workspace for the measured B300 TP4/TP8 deployments."""
+    # Disable token-threshold fused GEMM+RS workspace allocation under BI.
+    if envs.VLLM_BATCH_INVARIANT:
+        return None
     pc = vllm_config.parallel_config
     if (
         not current_platform.is_cuda()

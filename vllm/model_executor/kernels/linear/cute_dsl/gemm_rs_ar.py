@@ -38,6 +38,7 @@ from cutlass.cute.runtime import make_fake_stream, make_fake_tensor, make_ptr, n
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils import get_smem_capacity_in_bytes
 
+from vllm import envs
 from vllm.cute_utils import _tcgen05, mbarrier, simple_tma_copy, to_cta0_smem
 from vllm.distributed import get_tp_group
 from vllm.distributed.device_communicators.nvlink_fabric import (
@@ -1139,7 +1140,10 @@ def maybe_init_gemm_rs_ar(
     mode = "GEMM-AR" if all_reduce else "GEMM-RS"
     parallel_config = vllm_config.parallel_config
     tp_size = parallel_config.tensor_parallel_size
-    if parallel_config.use_ubatching:
+    if envs.VLLM_BATCH_INVARIANT:
+        # Disable token-threshold SM100 multimem GEMM-RS/AR under BI.
+        reason = "batch-invariant mode is enabled"
+    elif parallel_config.use_ubatching:
         reason = "ubatching is enabled"
     elif vllm_config.model_config.dtype != torch.bfloat16:
         reason = "the model dtype is not BF16"

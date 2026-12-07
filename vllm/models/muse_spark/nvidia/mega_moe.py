@@ -61,6 +61,9 @@ def _get_deep_gemm():
 
 
 def get_trtllm_token_threshold(vllm_config: VllmConfig) -> int:
+    if envs.VLLM_BATCH_INVARIANT:
+        # Disable token-count hybrid TRT-LLM/MegaMoE switching under BI.
+        return 0
     parallel = vllm_config.parallel_config
     if (
         vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"

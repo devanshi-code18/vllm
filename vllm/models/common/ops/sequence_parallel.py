@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import torch
 
+from vllm import envs
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -61,6 +62,8 @@ def can_sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether `sp_all_gather_matmul` applies to this shard and weight."""
     return (
         x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+        # Disable token-threshold fused symm-mem AG+matmul under BI.
+        and not envs.VLLM_BATCH_INVARIANT
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
         and not torch.cuda.is_current_stream_capturing()
