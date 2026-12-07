@@ -890,6 +890,7 @@ class MuseSparkMoE(nn.Module):
         (pooled, quantized_input), _ = maybe_execute_in_parallel(
             pool_and_quantize, route, *self._router_events, self._router_aux_stream
         )
+        self.experts._capture_routing(topk_ids)
         if use_trtllm:
             assert quantized_input is not None
             return self.experts.forward_trtllm(quantized_input, buffer, topk_ids)

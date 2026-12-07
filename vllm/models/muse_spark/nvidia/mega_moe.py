@@ -7,7 +7,7 @@ The ModelOpt NVFP4 checkpoint maps onto the kernel without requantization.
 
 import functools
 import inspect
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -108,6 +108,8 @@ class MuseSparkMegaMoEExperts(nn.Module):
     ) -> None:
         super().__init__()
         self.prefix = prefix
+        # Bound by bind_routed_experts_capturer when R3 capture is enabled.
+        self.capture_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.experts_start_idx = experts_start_idx
@@ -401,6 +403,19 @@ class MuseSparkMegaMoEExperts(nn.Module):
         assert self._transformed_l1 is not None, "finalize_weights() not called"
         return self.get_symm_buffer(), self.get_padding_mask(num_tokens)
 
+    @property
+    def layer_id(self) -> int:
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        return extract_layer_index(self.prefix)
+
+    def _capture_routing(self, topk_ids: torch.Tensor) -> None:
+        if self.capture_fn is not None:
+            ids = (
+                topk_ids.to(torch.int32) if topk_ids.dtype != torch.int32 else topk_ids
+            )
+            self.capture_fn(ids)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -409,6 +424,7 @@ class MuseSparkMegaMoEExperts(nn.Module):
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         buffer, is_padding = self.input_buffer(num_tokens)
+        self._capture_routing(topk_ids)
 
         if self.is_nvfp4:
             prepare_megamoe_nvfp4_inputs(

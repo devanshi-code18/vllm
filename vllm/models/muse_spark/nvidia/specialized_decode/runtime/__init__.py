@@ -161,6 +161,10 @@ def unsupported(vllm_config) -> str | None:
         ),
         (cache.block_size != 16, "KV cache block sizes but 16"),
         (vllm_config.kv_transfer_config is not None, "KV transfer"),
+        (
+            vllm_config.aux_output_config.enable_return_routed_experts,
+            "routed-experts capture (--enable-return-routed-experts)",
+        ),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode"),
     )
     reason = next((reason for failed, reason in checks if failed), None)

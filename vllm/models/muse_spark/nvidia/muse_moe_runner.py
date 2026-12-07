@@ -1019,6 +1019,7 @@ class MuseMoERunner(MoERunner):
         layer = self.routed_experts
         experts = self._prepared_nvfp4_experts
         assert experts is not None
+        routing_sink = layer.routing_sink
         if isinstance(routing, tuple):
             topk_ids, topk_weights = routing
             output = experts.apply_routed(
@@ -1031,7 +1032,17 @@ class MuseMoERunner(MoERunner):
                 layer.activation,
                 layer.global_num_experts,
             )
+            if routing_sink is not None:
+                routing_sink.capture_fn(topk_ids)
         else:
+            routing_replay_out = None
+            if routing_sink is not None:
+                if not experts.supports_routing_replay_capture():
+                    raise ValueError(
+                        "Routed-experts capture is not supported with monolithic MoE "
+                        f"kernel {type(experts).__name__}."
+                    )
+                routing_replay_out = routing_sink.buffer[: len(a1q)]
             output = experts.apply(
                 hidden_states=a1q,
                 w1=layer.w13_weight,
@@ -1044,7 +1055,11 @@ class MuseMoERunner(MoERunner):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
                 e_score_correction_bias=layer.e_score_correction_bias,
                 routed_scaling_factor=layer.routed_scaling_factor,
+                routing_replay_out=routing_replay_out,
             )
+            if routing_sink is not None:
+                assert routing_replay_out is not None
+                routing_sink.capture_fn(routing_replay_out)
         return self._maybe_reduce_final_output(
             output, None, self._fused_output_is_reduced
         )

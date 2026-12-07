@@ -95,6 +95,7 @@ class MuseSparkHybridMoEExperts(MuseSparkMegaMoEExperts):
 
         num_tokens = hidden_states.shape[0]
         topk_ids = topk_ids.to(torch.int32)
+        self._capture_routing(topk_ids)
         is_padding = self.get_padding_mask(num_tokens)
         if is_padding is not None:
             topk_ids = topk_ids.masked_fill(is_padding[:, None], -1)
