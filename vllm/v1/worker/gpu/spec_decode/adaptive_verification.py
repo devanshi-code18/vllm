@@ -609,6 +609,13 @@ def maybe_create_adaptive_verification_manager(
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
+    if envs.VLLM_BATCH_INVARIANT:
+        raise ValueError(
+            "Adaptive verification is incompatible with VLLM_BATCH_INVARIANT=1 "
+            "(draft budgets depend on batch composition and startup GPU timings). "
+            "Pass enable_adaptive_verification=false in the speculative config "
+            "to use fixed-length verification."
+        )
 
     # The selector rejects unsupported backends, but models that
     # hard-wire theirs (e.g. DeepSeek-V4) never go through it.

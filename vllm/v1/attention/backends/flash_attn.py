@@ -506,6 +506,32 @@ class FlashAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def batch_invariance_unsupported_reason(
+        cls,
+        head_size: int,
+        has_sliding_window: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        if not current_platform.is_cuda():
+            return None
+        fa_version = get_flash_attn_version(head_size=head_size)
+        if fa_version is None:
+            return (
+                "no batch-invariant FlashAttention version is available on "
+                "this device; use TRITON_ATTN"
+            )
+        # FA3's windowed prefill bits depend on where the chunk starts, so
+        # chunked-prefill splits and prefix-cache hits change them (#70717).
+        if has_sliding_window and device_capability.major == 9 and fa_version == 3:
+            return (
+                "FA3 sliding-window layers are not batch invariant (vLLM "
+                "issue #70717); use automatic selection or backend_per_kind "
+                '{"sliding_window": "TRITON_ATTN"}, or flash_attn_version=2 '
+                "for models without attention sinks"
+            )
+        return None
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return True
 
@@ -1249,6 +1275,19 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        # FA3 picks its kernel for head size <= 64 from max_seqlen_q (one or
+        # two MMA warpgroups at 64, non-causal decode at 1); floor it so every
+        # batch runs the same causal kernel until
+        # vllm-project/flash-attention#231 is pinned.
+        self.batch_invariant_min_seqlen_q = 0
+        if (
+            self.batch_invariant_enabled
+            and self.vllm_flash_attn_version == 3
+            and head_size <= 64
+        ):
+            self.batch_invariant_min_seqlen_q = max(
+                2, 64 // self.num_queries_per_kv + 1
+            )
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1430,7 +1469,9 @@ class FlashAttentionImpl(AttentionImpl):
 
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
+        max_seqlen_q = max(
+            attn_metadata.max_query_len, self.batch_invariant_min_seqlen_q
+        )
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
         scheduler_metadata = attn_metadata.scheduler_metadata

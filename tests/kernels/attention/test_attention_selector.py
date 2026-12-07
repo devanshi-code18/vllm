@@ -867,3 +867,131 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@pytest.mark.parametrize(
+    ("capability", "head_size", "has_sliding_window", "fa_version", "declined"),
+    [
+        # Hopper FA3: declines SWA (#70717); full-attention hd<=64 stays on FA3
+        # via FlashAttentionImpl.batch_invariant_min_seqlen_q.
+        (DeviceCapability(9, 0), 64, True, 3, True),
+        (DeviceCapability(9, 0), 64, False, 3, False),
+        (DeviceCapability(9, 0), 256, True, 3, True),
+        (DeviceCapability(9, 0), 128, False, 3, False),
+        (DeviceCapability(9, 0), 256, False, 3, False),
+        # Hopper explicit FA2: invariant for both SWA and head_size=64
+        (DeviceCapability(9, 0), 64, True, 2, False),
+        (DeviceCapability(9, 0), 64, False, 2, False),
+        # Ampere FA2 and Blackwell FA4->FA2 downgrade under BI
+        (DeviceCapability(8, 0), 64, True, 2, False),
+        (DeviceCapability(10, 0), 64, True, 2, False),
+        (DeviceCapability(10, 0), 256, True, 2, False),
+        # CUDA device with no BI FlashAttention version available falls back
+        (DeviceCapability(10, 0), 64, False, None, True),
+    ],
+)
+def test_flash_attn_batch_invariance_unsupported_reason(
+    capability, head_size, has_sliding_window, fa_version, declined
+):
+    """Under BI on Hopper, FA3 declines sliding-window layers (#70717) so
+    automatic selection routes them to TRITON_ATTN while full-attention layers
+    keep FLASH_ATTN (with batch_invariant_min_seqlen_q for head_size <= 64)."""
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    with (
+        patch.object(type(current_platform), "is_cuda", return_value=True),
+        patch(
+            "vllm.v1.attention.backends.flash_attn.get_flash_attn_version",
+            return_value=fa_version,
+        ),
+    ):
+        reason = FlashAttentionBackend.batch_invariance_unsupported_reason(
+            head_size, has_sliding_window, capability
+        )
+    assert (reason is not None) == declined
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize(
+    ("head_size", "has_sliding_window", "expect_triton_under_bi"),
+    [
+        (64, True, True),  # Muse Spark SWA layer -> TRITON_ATTN
+        (64, False, False),  # Muse Spark full-NoPE & granite hd=64 -> FA3
+        (128, True, True),  # SWA with hd > 64 -> TRITON_ATTN
+        (128, False, False),  # Full attention with hd > 64 -> FA3
+    ],
+)
+def test_hopper_validate_configuration_batch_invariance(
+    batch_invariant, head_size, has_sliding_window, expect_triton_under_bi
+):
+    """Default (non-BI) validation is unchanged; under BI, Hopper FA3 declines
+    SWA layers so automatic selection routes them to TRITON_ATTN while full
+    attention stays on FLASH_ATTN."""
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    with (
+        patch.object(type(current_platform), "is_cuda", return_value=True),
+        patch(
+            "vllm.v1.attention.backends.flash_attn.get_flash_attn_version",
+            return_value=3,
+        ),
+    ):
+        reasons = FlashAttentionBackend.validate_configuration(
+            head_size=head_size,
+            dtype=torch.bfloat16,
+            kv_cache_dtype=None,
+            block_size=16,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            use_per_head_quant_scales=False,
+            device_capability=DeviceCapability(9, 0),
+            attn_type=AttentionType.DECODER,
+            has_sliding_window=has_sliding_window,
+            use_batch_invariant=batch_invariant,
+        )
+    expect_declined = batch_invariant and expect_triton_under_bi
+    assert bool(reasons) is expect_declined
+
+
+@pytest.mark.parametrize(
+    ("batch_invariant", "fa_version", "head_size", "num_heads", "num_kv_heads", "want"),
+    [
+        (True, 3, 64, 128, 16, 9),  # Muse Spark GQA=8 -> max(2, 64//8 + 1)
+        (True, 3, 64, 16, 16, 65),  # MHA GQA=1 -> 64//1 + 1
+        (True, 3, 128, 128, 16, 0),  # head_size > 64 unaffected
+        (True, 2, 64, 128, 16, 0),  # FA2 unaffected
+        (False, 3, 64, 128, 16, 0),  # default (non-BI) unaffected
+    ],
+)
+def test_flash_attn_impl_batch_invariant_min_seqlen_q(
+    batch_invariant,
+    fa_version,
+    head_size,
+    num_heads,
+    num_kv_heads,
+    want,
+    monkeypatch,
+):
+    """Under BI on FA3 with head_size <= 64, FlashAttentionImpl floors
+    max_seqlen_q so decode and prefill run the same 2-WG causal kernel."""
+    import vllm.envs as envs
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    with patch(
+        "vllm.v1.attention.backends.flash_attn.get_flash_attn_version",
+        return_value=fa_version,
+    ):
+        impl = FlashAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=head_size**-0.5,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+        )
+    assert impl.batch_invariant_min_seqlen_q == want

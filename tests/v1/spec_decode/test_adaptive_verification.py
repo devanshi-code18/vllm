@@ -521,3 +521,36 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_maybe_create_adaptive_verification_rejects_batch_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defense-in-depth: AdaptiveVerificationManager refuses BI if called
+    directly without SpeculativeConfig disabling it."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT=1"):
+        maybe_create_adaptive_verification_manager(
+            enable_adaptive_verification=True,
+            attn_groups=[],
+            req_states=SimpleNamespace(num_speculative_steps=7),
+            query_start_loc=object(),
+            num_bonus_tokens=1,
+            max_total_logits=1,
+            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+        )
+    # Fixed verification (enable_adaptive_verification=False) returns None.
+    assert (
+        maybe_create_adaptive_verification_manager(
+            enable_adaptive_verification=False,
+            attn_groups=[],
+            req_states=SimpleNamespace(num_speculative_steps=7),
+            query_start_loc=object(),
+            num_bonus_tokens=1,
+            max_total_logits=1,
+            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+        )
+        is None
+    )

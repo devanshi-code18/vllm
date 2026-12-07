@@ -1685,6 +1685,17 @@ class VllmConfig:
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_FLOAT32_MATMUL_PRECISION != "highest"
+        ):
+            raise ValueError(
+                "VLLM_BATCH_INVARIANT=1 requires IEEE float32 matmul precision "
+                "and is incompatible with VLLM_FLOAT32_MATMUL_PRECISION="
+                f"{envs.VLLM_FLOAT32_MATMUL_PRECISION!r}. Unset "
+                "VLLM_FLOAT32_MATMUL_PRECISION or set it to 'highest'."
+            )
+
         if self.model_config is not None and self.model_config.is_submodel_config:
             # Derived view: the parent config was already validated. The code below
             # would check the view's architecture against the parent's deployment

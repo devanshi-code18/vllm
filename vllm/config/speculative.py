@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
 
+import vllm.envs as envs
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend, validate_moe_backend
@@ -1551,6 +1552,20 @@ class SpeculativeConfig:
                 )
                 self.enable_adaptive_verification = False
                 self.num_speculative_tokens_per_batch_size = None
+
+        if envs.VLLM_BATCH_INVARIANT and (
+            self.enable_adaptive_verification
+            or self.uses_dynamic_speculative_decoding()
+        ):
+            logger.warning_once(
+                "VLLM_BATCH_INVARIANT=1 is incompatible with adaptive "
+                "verification and dynamic speculative decoding "
+                "(num_speculative_tokens_per_batch_size), which vary "
+                "per-request draft counts by batch size and timing. "
+                "Disabling them to use fixed-length verification instead."
+            )
+            self.enable_adaptive_verification = False
+            self.num_speculative_tokens_per_batch_size = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
