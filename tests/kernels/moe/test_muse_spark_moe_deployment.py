@@ -176,12 +176,19 @@ def test_muse_spark_unquantized_moe_bi_and_default_backend(
         assert method.use_route_major is False
 
 
-def test_muse_spark_nvfp4_moe_fails_closed_under_bi(monkeypatch: pytest.MonkeyPatch):
-    """ModelOpt NVFP4 and online nvfp4_per_token fail closed with actionable
-    messages under VLLM_BATCH_INVARIANT=1."""
+def test_muse_spark_nvfp4_moe_fails_closed_under_bi(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch
+):
+    """Under VLLM_BATCH_INVARIANT=1, ModelOpt NVFP4 accepts VLLM_CUTLASS
+    (Blackwell), fails closed on non-CUTLASS backends (e.g., Hopper EMULATION),
+    and online nvfp4_per_token still fails closed."""
     from types import SimpleNamespace
 
     import vllm.envs as envs
+    from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsFp4,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
     from vllm.model_executor.layers.quantization.online.nvfp4 import (
         Nvfp4OnlineMoEMethod,
@@ -194,6 +201,21 @@ def test_muse_spark_nvfp4_moe_fails_closed_under_bi(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     quant_cfg = ModelOptNvFp4Config(
         is_checkpoint_nvfp4_serialized=True, exclude_modules=[]
+    )
+
+    # Blackwell: oracle selects VLLM_CUTLASS -> accepted and binds CutlassExpertsFp4.
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
+        lambda **_: (NvFp4MoeBackend.VLLM_CUTLASS, CutlassExpertsFp4),
+    )
+    method = MuseSparkModelOptNvFp4FusedMoE(quant_cfg, _moe_config())
+    assert method.nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS
+    assert method.experts_cls is CutlassExpertsFp4
+
+    # Non-Blackwell (e.g., Hopper oracle falls back to EMULATION): fails closed.
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
+        lambda **_: (NvFp4MoeBackend.EMULATION, None),
     )
     with pytest.raises(
         NotImplementedError,

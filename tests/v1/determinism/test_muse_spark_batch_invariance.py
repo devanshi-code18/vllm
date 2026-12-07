@@ -1507,39 +1507,111 @@ def test_muse_spark_dspark_adaptive_verification_batch_invariance(
     not SUPPORTS_NVFP4,
     reason="Muse Spark NVFP4 MoE requires Hopper (SM90) or Blackwell",
 )
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(600)
 def test_muse_spark_nvfp4_auto_batch_invariance(
     tiny_nvfp4_dir, monkeypatch: pytest.MonkeyPatch, capfd
 ):
-    """Muse Spark ModelOpt NVFP4 with `--moe-backend auto` under BI must fail
-    closed with an actionable error naming supported BI configs (BF16 / online
-    `fp8_per_channel`) instead of crashing inside the NVFP4 oracle (A)."""
+    """Muse Spark ModelOpt NVFP4 with `--moe-backend auto` under BI.
+
+    On Blackwell (SM100+), `oracle/nvfp4.py` selects `VLLM_CUTLASS`
+    (`CutlassExpertsFp4._supports_batch_invariance() -> True`), which runs
+    with Muse Spark's split w1/w3 scale compensation and post-expert RMSNorm
+    hook and must pass BS=1 vs BS=8 bitwise. On Hopper (SM90), `MARLIN` is
+    non-BI and `CutlassExpertsFp4` is unavailable, so startup must fail closed
+    with an actionable error naming supported BI configs.
+    """
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
 
-    capfd.readouterr()
-    with pytest.raises(Exception) as exc_info:
-        llm = _build_llm(
-            tiny_nvfp4_dir,
-            backend="TRITON_ATTN",
-            fa_version=None,
-            chunked=False,
-            max_num_seqs=16,
-            precision="nvfp4",
-            moe_backend="auto",
-            enable_prefix_caching=False,
+    backend = "TRITON_ATTN"
+    if not IS_BLACKWELL:
+        capfd.readouterr()
+        with pytest.raises(Exception) as exc_info:
+            llm = _build_llm(
+                tiny_nvfp4_dir,
+                backend=backend,
+                fa_version=None,
+                chunked=False,
+                max_num_seqs=16,
+                precision="nvfp4",
+                moe_backend="auto",
+                enable_prefix_caching=False,
+            )
+            llm.llm_engine.engine_core.shutdown()
+        captured = capfd.readouterr()
+        combined = (
+            f"{type(exc_info.value).__name__}: {exc_info.value}\n"
+            f"{captured.out}\n{captured.err}"
         )
-        llm.llm_engine.engine_core.shutdown()
-    captured = capfd.readouterr()
-    combined = (
-        f"{type(exc_info.value).__name__}: {exc_info.value}\n"
-        f"{captured.out}\n{captured.err}"
+        assert "VLLM_BATCH_INVARIANT=1" in combined and "fp8_per_channel" in combined, (
+            f"Expected actionable Hopper NVFP4 BI fail-closed error, got:\n{combined}"
+        )
+        return
+
+    llm = _build_llm(
+        tiny_nvfp4_dir,
+        backend=backend,
+        fa_version=None,
+        chunked=False,
+        max_num_seqs=16,
+        precision="nvfp4",
+        moe_backend="auto",
+        enable_prefix_caching=False,
     )
-    assert "VLLM_BATCH_INVARIANT=1" in combined and "fp8_per_channel" in combined, (
-        f"Expected actionable NVFP4 BI fail-closed error, got:\n{combined}"
-    )
+    try:
+        state = llm.collective_rpc(engine_bi_state)[0]
+        assert_engine_bi_state(
+            state,
+            expect_bi=True,
+            backend=backend,
+            fa_version=None,
+            precision="nvfp4",
+        )
+        nvfp4_classes = [
+            m["experts_cls"]
+            for m in state["moe_layers"]
+            if m["quant_method"] == "MuseSparkModelOptNvFp4FusedMoE"
+        ]
+        assert nvfp4_classes and all(c == "CutlassExpertsFp4" for c in nvfp4_classes), (
+            f"expected CutlassExpertsFp4 for NVFP4 layers, got {nvfp4_classes}"
+        )
+        bf16_classes = [
+            m["experts_cls"]
+            for m in state["moe_layers"]
+            if m["quant_method"] == "MuseSparkUnquantizedFusedMoE"
+        ]
+        assert bf16_classes and all(c == "TritonExperts" for c in bf16_classes), (
+            f"expected TritonExperts for BF16 layers, got {bf16_classes}"
+        )
+        rng = random.Random(12345)
+        targets = [_rand_token_ids(rng, 48), _rand_token_ids(rng, 300)]
+        fillers = [_rand_token_ids(rng, rng.randint(48, 220)) for _ in range(6)]
+        sp = SamplingParams(
+            temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=0
+        )
+        alone = [
+            _trace(
+                llm.generate([TokensPrompt(prompt_token_ids=p)], [sp], use_tqdm=False)[
+                    0
+                ]
+            )
+            for p in targets
+        ]
+        batch = [TokensPrompt(prompt_token_ids=p) for p in [*targets, *fillers]]
+        outs = llm.generate(batch, [sp] * len(batch), use_tqdm=False)
+        failures = []
+        for i, ref in enumerate(alone):
+            equal, line = _compare_traces(f"nvfp4-auto-bs8-t{i}", ref, _trace(outs[i]))
+            print(line)
+            if not equal:
+                failures.append(line)
+        if failures:
+            raise BatchInvarianceMismatch("\n".join(failures))
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.mark.skipif(

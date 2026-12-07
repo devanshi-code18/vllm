@@ -20,6 +20,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     nvfp4_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+    CutlassExpertsFp4,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
@@ -609,26 +612,63 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
     """
 
     muse_post_expert_finalize: MusePostExpertFinalize
+    supports_pre_processed_weights = False
 
     def __init__(
         self,
         quant_config: ModelOptNvFp4Config,
         moe_config: FusedMoEConfig,
     ) -> None:
-        if envs.VLLM_BATCH_INVARIANT:
-            raise NotImplementedError(
-                "Muse Spark ModelOpt NVFP4 MoE does not yet support "
-                "VLLM_BATCH_INVARIANT=1 (FLASHINFER_TRTLLM and Marlin are not "
-                "batch invariant, and VLLM_CUTLASS does not implement Muse "
-                "Spark's post-expert norm hook). Use BF16 (--moe-backend auto) "
-                "or online FP8 (quantization_config={'moe': 'fp8_per_channel'}) "
-                "under VLLM_BATCH_INVARIANT=1."
-            )
-        super().__init__(quant_config, moe_config)
+        bi_err = (
+            "Muse Spark ModelOpt NVFP4 MoE under VLLM_BATCH_INVARIANT=1 "
+            "requires VLLM_CUTLASS on Blackwell (SM100/SM120) with DP=1 and "
+            "no sequence parallelism. On unsupported hardware/topologies, use "
+            "BF16 (--moe-backend auto) or online FP8 "
+            "(quantization_config={'moe': 'fp8_per_channel'}) under "
+            "VLLM_BATCH_INVARIANT=1."
+        )
+        try:
+            super().__init__(quant_config, moe_config)
+        except NotImplementedError as exc:
+            if envs.VLLM_BATCH_INVARIANT:
+                raise NotImplementedError(f"{bi_err} (oracle: {exc})") from exc
+            raise
         self.use_route_major = (
             self.nvfp4_backend == NvFp4MoeBackend.MARLIN
             and current_platform.is_device_capability_family(90)
         )
+        if self.nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS:
+            if self.use_a16 or not self.moe.is_act_and_mul:
+                raise NotImplementedError(
+                    "MuseSpark CUTLASS NVFP4 MoE requires W4A4 SwiGLU checkpoints."
+                )
+            if (
+                moe_config.swiglu_limit is not None
+                or moe_config.swiglu_alpha is not None
+                or moe_config.swiglu_beta is not None
+            ):
+                raise NotImplementedError(
+                    "MuseSpark CUTLASS NVFP4 MoE does not support SwiGLU "
+                    "clamp/alpha/beta."
+                )
+            pc = moe_config.moe_parallel_config
+            if envs.VLLM_BATCH_INVARIANT and (
+                pc.dp_size > 1 or pc.is_sequence_parallel
+            ):
+                raise NotImplementedError(
+                    f"{bi_err} (got dp_size={pc.dp_size}, "
+                    f"is_sequence_parallel={pc.is_sequence_parallel}; "
+                    "CUDA reduce_scatter is not batch invariant)."
+                )
+            validate_deployment(moe_config, kernel_routes=False)
+            logger.info_once(
+                "MuseSpark NVFP4: CUTLASS W4A4 GEMMs with post-expert norm "
+                "finalization."
+            )
+            self.experts_cls = CutlassExpertsFp4
+            return
+        if envs.VLLM_BATCH_INVARIANT:
+            raise NotImplementedError(f"{bi_err} (got {self.nvfp4_backend}).")
         if self.use_route_major:
             _validate_route_major_deployment(moe_config)
             if not self.moe.is_act_and_mul:
@@ -640,8 +680,8 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
             return
         if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_TRTLLM:
             raise NotImplementedError(
-                "MuseSpark NVFP4 MoE requires FLASHINFER_TRTLLM or Marlin "
-                f"on Hopper; got {self.nvfp4_backend}."
+                "MuseSpark NVFP4 MoE requires FLASHINFER_TRTLLM, VLLM_CUTLASS, "
+                f"or Marlin on Hopper; got {self.nvfp4_backend}."
             )
         if self.use_a16 or not self.moe.is_act_and_mul:
             raise NotImplementedError(
@@ -659,6 +699,9 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         if self.use_route_major:
             self._process_hopper_marlin_weights(layer)
             _attach_post_expert_finalize(self)
+            return
+        if self.nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS:
+            self._process_cutlass_weights(layer)
             return
 
         w13_weight_scale_2 = layer.w13_weight_scale_2.data
@@ -728,6 +771,88 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         self.moe_kernel.fused_experts.keep_constants(layer)
         _attach_post_expert_finalize(self)
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def _process_cutlass_weights(self, layer: "MuseSparkRoutedExperts") -> None:
+        w13_weight_scale_2 = layer.w13_weight_scale_2.data
+        assert w13_weight_scale_2.ndim == 2 and w13_weight_scale_2.shape[1] == 2
+        w1_scale_2 = w13_weight_scale_2[:, 0].contiguous()
+        w3_scale_2 = w13_weight_scale_2[:, 1].contiguous()
+
+        (
+            w13,
+            w13_scale,
+            _,
+            a13_scale,
+            w2,
+            w2_scale,
+            _,
+            a2_scale,
+        ) = convert_to_nvfp4_moe_kernel_format(
+            nvfp4_backend=NvFp4MoeBackend.VLLM_CUTLASS,
+            layer=layer,
+            w13=layer.w13_weight,
+            w13_scale=layer.w13_weight_scale,
+            w13_scale_2=w1_scale_2,
+            a13_scale=layer.w13_input_scale,
+            w2=layer.w2_weight,
+            w2_scale=layer.w2_weight_scale,
+            w2_scale_2=layer.w2_weight_scale_2,
+            a2_scale=layer.w2_input_scale,
+            is_act_and_mul=True,
+        )
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w13_weight_scale", w13_scale)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, "w2_weight_scale", w2_scale)
+
+        # Keep the SiLU gate exact via g1_alphas = a13 * w1_s2; fold w3_s2 /
+        # w1_s2 into GEMM2's per-expert input quant scale so the intermediate
+        # NVFP4 quantization sees the exact true scale (act / a2).
+        a13 = a13_scale.to(torch.float32).contiguous()
+        a2 = a2_scale.to(torch.float32).contiguous()
+        w1_s2 = w1_scale_2.to(torch.float32)
+        w3_s2 = w3_scale_2.to(torch.float32)
+        w2_s2 = layer.w2_weight_scale_2.data.to(torch.float32)
+        # Guard zero w1_s2 (dead/pruned experts): avoids +Inf * 0.0f -> NaN
+        # inside `nvfp4_utils.cuh` while g1_alphas == 0 still zeroes GEMM1.
+        up_ratio = torch.where(
+            w1_s2 > 0, w3_s2 / w1_s2.clamp(min=1e-30), torch.ones_like(w1_s2)
+        )
+        g1_alphas = refill_derived(layer, "_g1_alphas", (a13 * w1_s2).contiguous())
+        g2_alphas = refill_derived(layer, "_g2_alphas", (a2 * w2_s2).contiguous())
+        a1_gscale = refill_derived(
+            layer,
+            "_a1_gscale",
+            torch.where(
+                a13 > 0, 1.0 / a13.clamp(min=1e-30), torch.zeros_like(a13)
+            ).contiguous(),
+        )
+        a2_gscale = refill_derived(
+            layer,
+            "_a2_gscale",
+            torch.where(
+                a2 > 0, up_ratio / a2.clamp(min=1e-30), torch.zeros_like(a2)
+            ).contiguous(),
+        )
+
+        self.moe_quant_config = nvfp4_moe_quant_config(
+            g1_alphas=g1_alphas,
+            g2_alphas=g2_alphas,
+            a1_gscale=a1_gscale,
+            a2_gscale=a2_gscale,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            is_scale_swizzled=True,
+        )
+        self.moe_kernel = make_nvfp4_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=CutlassExpertsFp4,
+            backend=NvFp4MoeBackend.VLLM_CUTLASS,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
+        _attach_post_expert_finalize(self)
 
     def _process_hopper_marlin_weights(self, layer: "MuseSparkRoutedExperts") -> None:
         # Keep the SiLU gate input exact; the up-side gain is compensated in

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUTLASS based Fused MoE kernels."""
 
+from collections.abc import Callable
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -16,6 +18,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    UnfinalizedMoEOutput,
+    route_major_moe_output,
 )
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
@@ -530,6 +536,8 @@ def run_cutlass_moe_fp4(
     expert_map: torch.Tensor | None = None,
     *,
     activation_config: ApplyMoEActivationConfig | None = None,
+    post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], object]
+    | None = None,
 ) -> None:
     """MoE implementation for FP4 Inputs.
 
@@ -558,8 +566,7 @@ def run_cutlass_moe_fp4(
 
     assumes that topk < k < n to satisfy - up/down projection expectations.
     """
-    topk_ids = _prepare_topk_ids_for_cutlass_fp4_moe(topk_ids, expert_map)
-
+    orig_topk_ids = topk_ids
     is_gated = activation.is_gated
     # For gated activations (e.g. SiLU), w1 output is 2*n (gate + up).
     # For non-gated activations (e.g. SiLU_NO_MUL), w1 output is n (up only).
@@ -595,6 +602,10 @@ def run_cutlass_moe_fp4(
     topk = topk_ids.size(1)
     out_dtype = a.dtype
     num_topk = topk_ids.size(1)
+    if m == 0:
+        return
+
+    topk_ids = _prepare_topk_ids_for_cutlass_fp4_moe(topk_ids, expert_map)
 
     expert_offsets = torch.empty((e + 1), dtype=torch.int32, device=device)
     blockscale_offsets = torch.empty((e + 1), dtype=torch.int32, device=device)
@@ -688,6 +699,13 @@ def run_cutlass_moe_fp4(
     c3 = ops.shuffle_rows(c3, c_map)
 
     assert output.dtype == out_dtype
+    if post_gemm2_hook is not None:
+        assert not apply_router_weight_on_input
+        post_gemm2_hook(
+            route_major_moe_output(c3, topk_weights, orig_topk_ids, expert_map),
+            output,
+        )
+        return
     if not apply_router_weight_on_input:
         output.copy_(
             (
@@ -807,6 +825,12 @@ class CutlassExpertsFp4(mk.FusedMoEExpertsModular):
     ):
         e, m, n, k, _ = self.moe_problem_size(hidden_states, w1, w2, topk_ids)
         n = w2.shape[2] * 2
+        hooked = self._uses_post_gemm2_hook(m)
+        if hooked and apply_router_weight_on_input:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support apply_router_weight_on_input."
+            )
 
         run_cutlass_moe_fp4(
             output=output,
@@ -832,6 +856,7 @@ class CutlassExpertsFp4(mk.FusedMoEExpertsModular):
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_map=expert_map,
             activation_config=self.activation_config,
+            post_gemm2_hook=self._run_post_gemm2_hook if hooked else None,
         )
 
 
