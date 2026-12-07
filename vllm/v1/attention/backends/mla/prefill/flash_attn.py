@@ -710,6 +710,27 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
             out=out,
         )
 
+    def run_prefill_one_pass(
+        self,
+        chunk: "MLACommonPrefillMetadata.ContextChunk",
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> torch.Tensor:
+        out = self._flash_attn_varlen_diff_headdims(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=chunk.query_start_loc,
+            cu_seqlens_k=chunk.pack_cu_seq_lens,
+            max_seqlen_q=chunk.max_query_len,
+            max_seqlen_k=chunk.pack_max_seq_len,
+            softmax_scale=self.scale,
+            causal=True,  # bottom-right aligned: row i sees context + new[:i + 1]
+        )
+        assert isinstance(out, torch.Tensor)
+        return out
+
 
 _FA4_MLA_PREFILL_KERNEL = FA4MLAPrefillKernel()
 _FA4_SPLIT_KV_COMBINE_KERNEL = FA4SplitKVCombineKernel()

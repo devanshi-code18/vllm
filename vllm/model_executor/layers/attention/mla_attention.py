@@ -2059,6 +2059,12 @@ class MLACommonPrefillMetadata:
         num_local_context_tokens: int = 0
         local_starts: list[int] | None = None
 
+        # One-pass prefill (batch invariance): rows of cat([context K/V, new
+        # K/V]) in per-request [context | new] order, and the packed K offsets.
+        pack_index: torch.Tensor | None = None
+        pack_cu_seq_lens: torch.Tensor | None = None
+        pack_max_seq_len: int = 0
+
         @property
         def num_requests(self) -> int:
             return self.request_slice.stop - self.request_slice.start
@@ -2071,6 +2077,8 @@ class MLACommonPrefillMetadata:
         context_lens_list: list[int]
         empty_token_slices: list[slice]
         dcp_manager: MLADCPManager | None = None
+        # Every chunk holds whole requests with their pack_* fields set.
+        one_pass: bool = False
 
     block_table: torch.Tensor
     query_start_loc: torch.Tensor
@@ -2231,8 +2239,13 @@ def plan_mla_context_chunks(
     max_context_chunk: int,
     split_alignment: int,
     padded_rows: Callable[[int], int],
+    split_requests: bool = True,
 ) -> list[_ContextChunkPlan]:
-    """Pack per-request contexts into workspace-sized chunks."""
+    """Pack per-request contexts into workspace-sized chunks.
+
+    Without `split_requests`, a request that does not fit the rest of a chunk
+    starts the next one; only a request larger than a whole chunk is split.
+    """
     assert max_context_chunk > 0
     assert split_alignment > 0
 
@@ -2271,7 +2284,11 @@ def plan_mla_context_chunks(
             remaining = context_lens[request] - start
             request_rows = padded_rows(start + remaining) - padded_rows(start)
             if rows + request_rows > row_budget:
-                split_len = aligned_split_len(start, remaining, row_budget - rows)
+                split_len = (
+                    aligned_split_len(start, remaining, row_budget - rows)
+                    if split_requests or rows == 0
+                    else 0
+                )
                 if split_len > 0:
                     starts.append(start)
                     seq_lens.append(split_len)
@@ -2325,6 +2342,7 @@ def build_mla_chunked_context_metadata(
     dcp_virtual_block_size: int,
     dcp_manager: MLADCPManager | None = None,
     align_indptr: bool = False,
+    one_pass: bool = False,
 ) -> "MLACommonPrefillMetadata.ChunkedContextMetadata | None":
     """Build chunked-context metadata for an MLA prefill.
 
@@ -2345,6 +2363,8 @@ def build_mla_chunked_context_metadata(
         dcp_virtual_block_size: `dcp_local_block_size * dcp_world_size`.
         dcp_manager: Shared MLA DCP collective manager.
         align_indptr: Align packed int32 indptr slices to 16 bytes for CuTe DSL.
+        one_pass: Keep each request whole in one chunk and build the pack_*
+            fields, unless some request's context exceeds a chunk.
 
     Returns:
         The chunked-context metadata, or None when no prefill has any context.
@@ -2388,7 +2408,9 @@ def build_mla_chunked_context_metadata(
         max_context_chunk,
         chunk_alignment,
         padded_rows,
+        split_requests=not one_pass,
     )
+    one_pass = one_pass and not any(plan.is_continuation for plan in plans)
 
     query_start_loc = prefill_query_start_loc_cpu.tolist()
     empty_token_slices = [
@@ -2545,6 +2567,15 @@ def build_mla_chunked_context_metadata(
                 local_token_slice
             ]
             chunk.local_starts = local_starts_per_chunk[index]
+        if one_pass:
+            pack_index, pack_cu = _one_pass_pack(plan.seq_lens, query_lens)
+            chunk.pack_index = async_tensor_h2d(
+                pack_index, device=device, dtype=torch.int64
+            )
+            chunk.pack_cu_seq_lens = async_tensor_h2d(
+                pack_cu, device=device, dtype=torch.int32
+            )
+            chunk.pack_max_seq_len = int(np.diff(pack_cu).max())
         chunks.append(chunk)
 
     return MLACommonPrefillMetadata.ChunkedContextMetadata(
@@ -2554,7 +2585,20 @@ def build_mla_chunked_context_metadata(
         context_lens_list=context_lens,
         empty_token_slices=empty_token_slices,
         dcp_manager=dcp_manager,
+        one_pass=one_pass,
     )
+
+
+def _one_pass_pack(
+    context_lens: list[int], query_lens: list[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rows of cat([context, new]) in per-request [context | new] order, and
+    the cumulative packed length per request."""
+    ctx, new = np.asarray(context_lens), np.asarray(query_lens)
+    starts = np.stack([ctx.cumsum() - ctx, ctx.sum() + new.cumsum() - new], 1).ravel()
+    lens = np.stack([ctx, new], 1).ravel()
+    index = np.repeat(starts - lens.cumsum() + lens, lens) + np.arange(lens.sum())
+    return index, np.concatenate([[0], (ctx + new).cumsum()])
 
 
 class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
@@ -2584,6 +2628,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     # Use `query_len_support` (above) to set this automatically
     # when speculative decoding is enabled.
     reorder_batch_threshold: int = 1
+
+    # Prefill rows attend to their cached context and new tokens in one pass
+    # (no LSE merge) when every request's context fits one workspace chunk.
+    one_pass_prefill: bool = False
 
     def _validate_dspark_dcp_support(self, supports_dcp_with_varlen: bool) -> None:
         speculative_config = getattr(self.vllm_config, "speculative_config", None)
@@ -2957,6 +3005,9 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 dcp_virtual_block_size=self.dcp_virtual_block_size,
                 dcp_manager=self.dcp_manager,
                 align_indptr=align_indptr,
+                one_pass=self.one_pass_prefill
+                and self.dcp_world_size == 1
+                and not self.use_pcp,
             )
 
             prefill_metadata = MLACommonPrefillMetadata(
@@ -3265,7 +3316,12 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
+        new_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        out: torch.Tensor | None = None,
     ):
+        """Attend to the cached context, chunk by chunk, and merge by LSE; with
+        `new_kv`, attend to each request's [context | new] keys in one causal pass
+        and write the result to `out`."""
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.prefill_backend is not None
@@ -3356,6 +3412,18 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
 
             k = self._concat_k_nope_k_pe(k_nope, k_pe)
+
+            if new_kv is not None:
+                assert out is not None and chunk.pack_index is not None
+                ts, index = chunk.token_slice, chunk.pack_index
+                attn_output = prefill_metadata.prefill_backend.run_prefill_one_pass(
+                    chunk=chunk,
+                    q=q[ts],
+                    k=torch.cat([k, new_kv[0][ts]])[index],
+                    v=torch.cat([v, new_kv[1][ts]])[index],
+                )
+                out[ts] = attn_output[..., : self.v_head_dim]
+                continue
 
             attn_output, attn_softmax_lse = (
                 prefill_metadata.prefill_backend.run_prefill_context_chunk(
@@ -3572,6 +3640,21 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         if use_fp8_prefill:
             k = k.to(prefill_metadata.q_data_type)
             v = v.to(prefill_metadata.q_data_type)
+
+        chunked_context = prefill_metadata.chunked_context
+        if chunked_context is not None and chunked_context.one_pass:
+            out = output.view(-1, self.num_heads, self.v_head_dim)
+            if chunked_context.empty_token_slices:
+                o = prefill_metadata.prefill_backend.run_prefill_new_tokens(
+                    q=q, k=k, v=v, return_softmax_lse=False
+                )
+                assert isinstance(o, torch.Tensor)
+                for ts in chunked_context.empty_token_slices:
+                    out[ts] = o[ts, ..., : self.v_head_dim]
+            self._compute_prefill_context(
+                q, kv_c_and_k_pe_cache, attn_metadata, k_scale, (k, v), out
+            )
+            return
 
         output_prefill = prefill_metadata.prefill_backend.run_prefill_new_tokens(
             q=q,

@@ -8,6 +8,7 @@ chunk never covers a prefill without context (which is why the partial no
 longer needs an empty-span masking pass).
 """
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,7 @@ def build_chunked_context(
     block_size: int = BLOCK_SIZE,
     dcp_world_size: int = 1,
     dcp_local_block_size: int = 1,
+    one_pass: bool = False,
 ):
     query_start_loc = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
     query_start_loc[1:] = torch.tensor(query_lens, dtype=torch.int32).cumsum(0)
@@ -52,6 +54,7 @@ def build_chunked_context(
         dcp_world_size=dcp_world_size,
         dcp_local_block_size=dcp_local_block_size,
         dcp_virtual_block_size=dcp_local_block_size * dcp_world_size,
+        one_pass=one_pass,
     )
 
 
@@ -149,6 +152,48 @@ def test_chunks_gather_every_context_row_exactly_once(context_lens, workspace_si
             assert start == cursor
             cursor += length
         assert cursor == expected[request]
+
+
+@pytest.mark.parametrize(
+    "context_lens",
+    [[960, 16, 16, 16], [600, 600], [1024, 1024, 1024], [37, 0, 1000, 5]],
+)
+def test_one_pass_chunks_pack_whole_requests_context_first(context_lens):
+    """A one-pass prefill attends to each request's [context | new] keys.
+
+    So no chunk may split a request's context, and `pack_index` must put each
+    request's context rows, in order, right before its new-token rows.
+    """
+    query_lens = [3, 5, 7, 2][: len(context_lens)]
+    metadata = build_chunked_context(context_lens, query_lens, 1024, one_pass=True)
+    assert metadata is not None and metadata.one_pass
+    covered: list[int] = []
+    for chunk in metadata.chunks:
+        requests = range(chunk.request_slice.start, chunk.request_slice.stop)
+        covered += requests
+        assert chunk.starts.tolist() == [0] * len(requests)
+        assert chunk.seq_lens.tolist() == [context_lens[r] for r in requests]
+        context = [("ctx", r, j) for r in requests for j in range(context_lens[r])]
+        new = [("new", r, i) for r in requests for i in range(query_lens[r])]
+        rows = context + new
+        assert [rows[i] for i in chunk.pack_index.tolist()] == [
+            row for r in requests for row in rows if row[1] == r
+        ]
+        packed_lens = [context_lens[r] + query_lens[r] for r in requests]
+        assert chunk.pack_cu_seq_lens.tolist() == list(
+            itertools.accumulate(packed_lens, initial=0)
+        )
+        assert chunk.pack_max_seq_len == max(packed_lens)
+    assert covered == [r for r, length in enumerate(context_lens) if length > 0]
+
+
+def test_one_pass_falls_back_when_a_context_exceeds_a_chunk():
+    """A request longer than the workspace must be split, so the step keeps the
+    per-chunk LSE merge instead of a one-pass prefill."""
+    metadata = build_chunked_context([2048, 32], [3, 5], 1024, one_pass=True)
+    assert metadata is not None and not metadata.one_pass
+    assert [chunk.is_continuation for chunk in metadata.chunks] == [False, True, False]
+    assert all(chunk.pack_index is None for chunk in metadata.chunks)
 
 
 def test_continuation_is_confined_to_a_chunks_first_request():

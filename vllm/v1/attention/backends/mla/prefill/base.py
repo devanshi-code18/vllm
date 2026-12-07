@@ -191,3 +191,14 @@ class MLAPrefillBackend(ABC):
         out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError
+
+    def run_prefill_one_pass(
+        self,
+        chunk: "MLACommonPrefillMetadata.ContextChunk",
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> torch.Tensor:
+        """Causal attention of each request's new tokens to its packed
+        [context | new] keys (`chunk.pack_cu_seq_lens`)."""
+        raise NotImplementedError(f"{self.get_name()} has no one-pass prefill")
