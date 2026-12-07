@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     CompilationConfig,
@@ -527,3 +528,140 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize(
+    "num_experts,topk",
+    [(128, 8), (256, 8), (384, 8), (512, 8), (512, 16), (512, 22), (768, 16)],
+)
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_grouped_topk_single_group_batch_invariance(
+    num_experts: int,
+    topk: int,
+    scoring_func: str,
+    renormalize: bool,
+):
+    """Single-group routing must be bit-identical across the 1024-token switch."""
+    set_random_seed(0)
+    logits = torch.randn((2048, num_experts), dtype=torch.float32, device="cuda")
+    bias = torch.randn((num_experts,), dtype=torch.float32, device="cuda")
+    if scoring_func == "softmax":
+        inputs = torch.softmax(logits, dim=-1)
+        sf_id = 0
+    else:
+        inputs = logits
+        sf_id = 1
+
+    def run(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return ops.grouped_topk(
+            inputs[:n].contiguous(), 1, 1, topk, renormalize, 2.5, bias, sf_id
+        )
+
+    ref_weights, ref_ids = run(2048)
+    for n in (1, 16, 17, 1024, 1025):
+        weights, ids = run(n)
+        assert torch.equal(ids, ref_ids[:n])
+        assert torch.equal(weights, ref_weights[:n])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("bias_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_grouped_topk_single_group_batch_invariance_dtypes(
+    scoring_func: str,
+    input_dtype: torch.dtype,
+    bias_dtype: torch.dtype,
+):
+    """Block (1024) and warp (1025) paths must agree across all input/bias dtypes."""
+    set_random_seed(0)
+    logits = torch.randn((1025, 256), dtype=input_dtype, device="cuda")
+    bias = torch.randn((256,), dtype=bias_dtype, device="cuda")
+    if scoring_func == "softmax":
+        inputs = torch.softmax(logits, dim=-1)
+        sf_id = 0
+    else:
+        inputs = logits
+        sf_id = 1
+
+    block_weights, block_ids = ops.grouped_topk(
+        inputs[:1024].contiguous(), 1, 1, 8, True, 1.0, bias, sf_id
+    )
+    warp_weights, warp_ids = ops.grouped_topk(inputs, 1, 1, 8, True, 1.0, bias, sf_id)
+
+    assert torch.equal(warp_ids[:1024], block_ids)
+    assert torch.equal(warp_weights[:1024], block_weights)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("num_experts", [128, 256])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_grouped_topk_single_group_warp_no_bias_cancellation(
+    num_experts: int,
+    renormalize: bool,
+):
+    """Warp path must not lose unbiased weights via `(unbiased + bias) - bias`."""
+    # sigmoid_accurate(-15.0) ~= 2.98e-7 < 0.5 * ulp(10.0) ~= 4.77e-7, so
+    # (unbiased + 10.0) - 10.0 collapses to 0.0 in FP32.
+    logits = torch.full((1025, num_experts), -20.0, dtype=torch.float32, device="cuda")
+    logits[:, :8] = -15.0
+    bias = torch.zeros((num_experts,), dtype=torch.float32, device="cuda")
+    bias[:8] = 10.0
+
+    # Include non-finite rows to verify the invalid-lane guard on both E=128 and 256.
+    logits[1] = float("nan")
+    logits[2] = float("nan")
+    logits[2, :4] = -15.0
+    logits[2, 4] = float("inf")
+    logits[2, 5] = float("-inf")
+
+    warp_weights, warp_ids = _run_single_group_topk(
+        logits, bias, 8, scoring_func="sigmoid", renormalize=renormalize
+    )
+
+    expected_ids = torch.arange(8, dtype=torch.int32, device="cuda")
+    assert torch.equal(warp_ids[0], expected_ids)
+    assert torch.equal(warp_ids[1], expected_ids)
+    assert torch.equal(warp_ids[2], expected_ids)
+    if renormalize:
+        expected_w = torch.full((8,), 1.0 / 8, dtype=torch.float32, device="cuda")
+        torch.testing.assert_close(warp_weights[0], expected_w, rtol=0, atol=1e-7)
+        torch.testing.assert_close(warp_weights[1], expected_w, rtol=0, atol=1e-7)
+        expected_partial = torch.tensor(
+            [0.25, 0.25, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        torch.testing.assert_close(warp_weights[2], expected_partial, rtol=0, atol=1e-7)
+    else:
+        expected_val = float(
+            0.5 * torch.tanh(torch.tensor(-7.5, dtype=torch.float32)) + 0.5
+        )
+        expected_w = torch.full((8,), expected_val, dtype=torch.float32, device="cuda")
+        torch.testing.assert_close(warp_weights[0], expected_w, rtol=0, atol=1.5e-7)
+        assert torch.all(warp_weights[0] > 0)
+        assert torch.all(warp_weights[1] == 0)
+        torch.testing.assert_close(
+            warp_weights[2, :4], expected_w[:4], rtol=0, atol=1.5e-7
+        )
+        assert torch.all(warp_weights[2, :4] > 0)
+        assert torch.all(warp_weights[2, 4:] == 0)
+
+    if num_experts >= 256:
+        block_weights, block_ids = _run_single_group_topk(
+            logits[:1024].contiguous(),
+            bias,
+            8,
+            scoring_func="sigmoid",
+            renormalize=renormalize,
+        )
+        assert torch.equal(warp_ids[:1024], block_ids)
+        assert torch.equal(warp_weights[:1024], block_weights)

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import json
 import os
 import random
+from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
@@ -13,6 +16,7 @@ from utils import (
     _extract_step_logprobs,
     _prompt_with_tokens,
     _random_prompt,
+    skip_if_not_cuda,
     skip_if_not_cuda_alike,
     skip_unsupported,
 )
@@ -1067,6 +1071,145 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
             f"Prompt {i}: logprobs differ alone vs batched; "
             f"max abs diff {(lp1 - lpN).abs().max():.3e}"
         )
+
+
+def _save_tiny_single_group_moe_checkpoint(output_dir: Path, seed: int = 0) -> Path:
+    """Write a 1-layer BF16 GLM-4 MoE checkpoint (256 experts, n_group=1)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    hidden = 256
+    moe_inter = 128
+    num_experts = 256
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 64
+    vocab = 512
+
+    cfg = {
+        "architectures": ["Glm4MoeForCausalLM"],
+        "model_type": "glm4_moe",
+        "torch_dtype": "bfloat16",
+        "hidden_size": hidden,
+        "intermediate_size": 512,
+        "moe_intermediate_size": moe_inter,
+        "num_hidden_layers": 1,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "first_k_dense_replace": 0,
+        "n_routed_experts": num_experts,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 8,
+        "n_group": 1,
+        "topk_group": 1,
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 1.0,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-5,
+        "max_position_embeddings": 2048,
+        "vocab_size": vocab,
+        "tie_word_embeddings": False,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+    }
+    (output_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+    gen = torch.Generator().manual_seed(seed)
+
+    def _w(shape: tuple[int, ...], scale: float, dtype=torch.bfloat16) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype).normal_(0.0, scale, generator=gen)
+
+    p = "model.layers.0"
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    # Reserve channel 0 as a constant-sign residual channel so every token's
+    # router logits on experts 0..7 land in the FP32 bias-cancellation window
+    # (sigmoid_accurate > 0, but (unbiased + bias) - bias == 0 on unpatched warp).
+    embed = _w((vocab, hidden), 0.5)
+    embed[:, 0] = 1.0
+    o_proj = _w((hidden, q_dim), q_dim**-0.5)
+    o_proj[0, :] = 0.0
+    gate_w = _w((num_experts, hidden), hidden**-0.5, torch.float32)
+    gate_w[:8, :] = 0.0
+    gate_w[:8, 0] = -7.0
+    bias = torch.zeros((num_experts,), dtype=torch.float32)
+    bias[:8] = 65536.0
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": embed,
+        "model.norm.weight": torch.ones((hidden,), dtype=torch.bfloat16),
+        "lm_head.weight": _w((vocab, hidden), hidden**-0.5),
+        f"{p}.input_layernorm.weight": torch.ones((hidden,), dtype=torch.bfloat16),
+        f"{p}.self_attn.q_proj.weight": _w((q_dim, hidden), hidden**-0.5),
+        f"{p}.self_attn.k_proj.weight": _w((kv_dim, hidden), hidden**-0.5),
+        f"{p}.self_attn.v_proj.weight": _w((kv_dim, hidden), hidden**-0.5),
+        f"{p}.self_attn.o_proj.weight": o_proj,
+        f"{p}.post_attention_layernorm.weight": torch.ones(
+            (hidden,), dtype=torch.bfloat16
+        ),
+        f"{p}.mlp.gate.weight": gate_w,
+        f"{p}.mlp.gate.e_score_correction_bias": bias,
+        f"{p}.mlp.shared_experts.gate_proj.weight": _w(
+            (moe_inter, hidden), hidden**-0.5
+        ),
+        f"{p}.mlp.shared_experts.up_proj.weight": _w((moe_inter, hidden), hidden**-0.5),
+        f"{p}.mlp.shared_experts.down_proj.weight": _w(
+            (hidden, moe_inter), moe_inter**-0.5
+        ),
+    }
+    for e in range(num_experts):
+        ep = f"{p}.mlp.experts.{e}"
+        tensors[f"{ep}.gate_proj.weight"] = _w((moe_inter, hidden), hidden**-0.5)
+        tensors[f"{ep}.up_proj.weight"] = _w((moe_inter, hidden), hidden**-0.5)
+        tensors[f"{ep}.down_proj.weight"] = _w((hidden, moe_inter), moe_inter**-0.5)
+    save_file(tensors, str(output_dir / "model.safetensors"))
+    return output_dir
+
+
+@skip_if_not_cuda
+@pytest.mark.timeout(300)
+def test_single_group_moe_logprobs_bitwise_across_1024_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Single-group biased-sigmoid MoE routing must match across 1024->1025 tokens."""
+    # Disable V1 engine multiprocessing so [needle, filler] always prefill in one
+    # deterministic 1056-token step without ZMQ queue races.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    ckpt_dir = _save_tiny_single_group_moe_checkpoint(tmp_path / "tiny_glm4_moe")
+    rng = random.Random(0)
+    needle = TokensPrompt(prompt_token_ids=[rng.randint(3, 511) for _ in range(32)])
+    filler = TokensPrompt(prompt_token_ids=[rng.randint(3, 511) for _ in range(1024)])
+    sp = SamplingParams(temperature=0.0, max_tokens=8, logprobs=1, ignore_eos=True)
+
+    llm = LLM(
+        model=str(ckpt_dir),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.3,
+    )
+    try:
+        lp1, tok1 = _extract_step_logprobs(
+            llm.generate([needle], sp, use_tqdm=False)[0]
+        )
+        # Combined prefill has 32 + 1024 = 1056 tokens (> 1024 warp threshold).
+        lpN, tokN = _extract_step_logprobs(
+            llm.generate([needle, filler], sp, use_tqdm=False)[0]
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    assert lp1 is not None and lpN is not None
+    assert tok1 == tokN, f"Tokens differ across 1024-token switch: {tok1} vs {tokN}"
+    assert torch.equal(lp1, lpN), (
+        "Logprobs differ across 1024-token switch; "
+        f"max abs diff {(lp1 - lpN).abs().max():.3e}"
+    )
 
 
 def LLM_with_max_seqs(
