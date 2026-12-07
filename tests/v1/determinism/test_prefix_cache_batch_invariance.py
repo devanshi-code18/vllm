@@ -56,14 +56,17 @@ def _engines() -> list[tuple[str, str, int | None]]:
     return engines
 
 
-def _known_failure(model: str, backend: str, flash_attn_version: int | None):
+def _known_failure(
+    model: str, backend: str, flash_attn_version: int | None, chunked: bool
+):
+    # FA3 sliding-window prefill bits depend on where the chunk starts. Granite's
+    # whole-prompt hits start on an FA3 query-tile boundary, so only chunks move it.
     if (
         IS_HOPPER
-        and model in (GRANITE_SWA, GPT_OSS)
         and backend == "FLASH_ATTN"
         and flash_attn_version is None
+        and (model == GPT_OSS or (model == GRANITE_SWA and chunked))
     ):
-        # FA3 sliding-window prefill bits depend on where the chunk starts.
         return "https://github.com/vllm-project/vllm/issues/70717"
     return None
 
@@ -162,7 +165,7 @@ def test_prefix_cache_hit_matches_miss(engine, case, request):
         next to other prefills and decodes.
     """
     llm, (model, backend, version, chunked) = engine
-    if issue := _known_failure(model, backend, version):
+    if issue := _known_failure(model, backend, version, chunked):
         request.applymarker(
             pytest.mark.xfail(raises=HitMissMismatch, strict=True, reason=issue)
         )
