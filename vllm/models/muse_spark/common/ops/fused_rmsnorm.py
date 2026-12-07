@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -340,7 +341,7 @@ def fused_rmsnorm_fwd(
     # at larger T. B300, D=8192 (us, median): T=512 wants bD 4096 (14.4 vs
     # 18.1), T=8192 wants 2048 (136.6 vs 170.1); T=1 keeps the single tile
     # (8.2 vs 12.3 at bD 2048).
-    if residual:
+    if residual and not envs.VLLM_BATCH_INVARIANT:
         if T >= 2048:
             bD = min(bD, 2048)
         elif T >= 128:
@@ -650,7 +651,12 @@ def _norm_residual_norm(
     bT = max(1, _BOUNDARY_TILE_ELEMS // bD)
 
     num_warps = 32 if bD >= 8192 else (16 if bD >= 4096 else 8)
-    if D == 8192 and T >= 256 and current_platform.is_device_capability(100):
+    if (
+        not envs.VLLM_BATCH_INVARIANT
+        and D == 8192
+        and T >= 256
+        and current_platform.is_device_capability(100)
+    ):
         bT = 2
         num_warps = 8
     if current_platform.is_rocm():

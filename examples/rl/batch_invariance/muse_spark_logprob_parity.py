@@ -10,10 +10,11 @@ Real Muse Spark Open (816B/42B MoE, ~1.64 TB BF16) cannot run on one GPU; this
 script generates a deterministic local 4-layer `MuseSparkConfig` checkpoint on
 the fly (or reads `--model-dir`) with zero network downloads.
 
-Strict CUDA bitwise parity targets `--backend FLASH_ATTN` (matching vLLM's
-`flash_attn_varlen_func` with `num_splits=1`). `--backend TRITON_ATTN` runs an
-unfused FP32 SDPA reference (useful for diagnostic delta checks, not bitwise
-matched to paged `unified_attention`).
+Strict CUDA bitwise parity supports `--backend FLASH_ATTN` (matching vLLM's
+`flash_attn_varlen_func` with `num_splits=1` and fused QK-norm/RoPE),
+`--backend TRITON_ATTN` (matching paged `unified_attention` and CuTeDSL
+`qk_norm`), and `--backend auto` (Hopper mixed FA3 full-NoPE + Triton SWA;
+FA2 on Blackwell/Ampere).
 
 Usage (1x GPU):
     VLLM_WORKER_MULTIPROC_METHOD=spawn \\
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import math
 import os
 import random
@@ -46,6 +48,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import vllm.envs as envs  # noqa: E402
 from tests.v1.determinism.muse_spark_tiny import (  # noqa: E402
     TINY_VOCAB_SIZE,
     TinyMuseSparkSpec,
@@ -315,7 +318,7 @@ def trainer_logprobs_muse_spark(
     device: torch.device,
     attn_backend: str = "FLASH_ATTN",
     fa_version: int | None = None,
-    dual_norm_backend: str = "triton",
+    dual_norm_backend: str = "auto",
 ) -> list[torch.Tensor]:
     """Score `completions` with one packed PyTorch forward of the tiny Muse
     Spark checkpoint using vLLM's batch-invariant kernels on CUDA (or exact
@@ -326,7 +329,6 @@ def trainer_logprobs_muse_spark(
     use_cuda = device.type == "cuda"
 
     if use_cuda:
-        import vllm.envs as envs
         from vllm import _custom_ops as ops
         from vllm.model_executor.determinism.batch_invariant import (
             init_batch_invariance,
@@ -387,39 +389,58 @@ def trainer_logprobs_muse_spark(
             post_input_scale: bool,
             out_dtype: torch.dtype,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            post_weight_args = {"post_weight": post_w} if post_w is not None else {}
             if (
                 dual_norm_backend == "auto"
                 and gated_residual_next_rmsnorm is not None
-                and branch.shape[0] < _FLASHINFER_DUAL_NORM_MAX_TOKENS
+                and (
+                    envs.VLLM_BATCH_INVARIANT
+                    or branch.shape[0] < _FLASHINFER_DUAL_NORM_MAX_TOKENS
+                )
                 and out_dtype == torch.bfloat16
-                and supports_gated_residual_next_rmsnorm(
-                    branch,
-                    stream,
-                    pre_w,
-                    alpha,
-                    beta,
-                    **post_weight_args,
-                )
             ):
-                new_stream, out = gated_residual_next_rmsnorm(
-                    branch,
-                    stream,
-                    pre_w,
-                    alpha,
-                    beta,
-                    post_eps=post_eps,
-                    next_eps=pre_eps,
-                    next_gain_center=pre_gain_center,
-                    enable_pdl=True,
-                    **post_weight_args,
-                    **(
-                        {"post_gain_center": post_gain_center}
-                        if post_w is not None
+                supports_params = inspect.signature(
+                    supports_gated_residual_next_rmsnorm
+                ).parameters
+                kernel_params = inspect.signature(
+                    gated_residual_next_rmsnorm
+                ).parameters
+                if post_w is None or "post_weight" in supports_params:
+                    post_args = {"post_weight": post_w} if post_w is not None else {}
+                    backend_args = (
+                        {"backend": "cute"}
+                        if envs.VLLM_BATCH_INVARIANT
+                        and "backend" in supports_params
+                        and "backend" in kernel_params
                         else {}
-                    ),
-                )
-                return out, new_stream
+                    )
+                    if supports_gated_residual_next_rmsnorm(
+                        branch,
+                        stream,
+                        pre_w,
+                        alpha,
+                        beta,
+                        **post_args,
+                        **backend_args,
+                    ):
+                        new_stream, out = gated_residual_next_rmsnorm(
+                            branch,
+                            stream,
+                            pre_w,
+                            alpha,
+                            beta,
+                            post_eps=post_eps,
+                            next_eps=pre_eps,
+                            next_gain_center=pre_gain_center,
+                            enable_pdl=True,
+                            **post_args,
+                            **backend_args,
+                            **(
+                                {"post_gain_center": post_gain_center}
+                                if post_w is not None
+                                else {}
+                            ),
+                        )
+                        return out, new_stream
             return fused_norm_residual_norm_fwd(
                 branch,
                 stream,
@@ -554,7 +575,21 @@ def trainer_logprobs_muse_spark(
         qkv_og = linear_fn(attn_in, w_qkv_og)
         theta = float(tc.layer_rope_theta[i])
 
-        if use_cuda and attn_backend == "FLASH_ATTN":
+        sw = tc.sliding_window if tc.layer_types[i] == "sliding_attention" else None
+        is_hopper = False
+        use_triton_attn = False
+        if use_cuda:
+            from vllm.platforms import current_platform
+
+            is_hopper = current_platform.is_device_capability(90)
+            use_triton_attn = attn_backend == "TRITON_ATTN" or (
+                attn_backend == "auto"
+                and is_hopper
+                and sw is not None
+                and fa_version != 2
+            )
+
+        if use_cuda and not use_triton_attn:
             # Match `MuseSparkAttention._qk_norm_rope_kv_insert`: calling the
             # fused QK-norm + RoPE kernel without a KV cache skips the insert
             # while reproducing exact kernel rounding on FLASH_ATTN.
@@ -577,12 +612,48 @@ def trainer_logprobs_muse_spark(
         else:
             q, k, v, og = qkv_og.split([q_size, kv_size, kv_size, q_size], dim=-1)
             if use_cuda:
-                q = rms_norm_fn(
-                    q.reshape(-1, hd), None, tc.rms_norm_eps, out_dtype=torch.bfloat16
-                ).reshape(num_tokens, num_heads, hd)
-                k = rms_norm_fn(
-                    k.reshape(-1, hd), None, tc.rms_norm_eps, out_dtype=torch.bfloat16
-                ).reshape(num_tokens, num_kv_heads, hd)
+                from vllm.models.muse_spark.nvidia.ops.cute_dsl.qk_norm import (
+                    qk_norm,
+                    supports_qk_norm,
+                )
+
+                if supports_qk_norm(torch.bfloat16, hd):
+                    q = qk_norm(q, hd, tc.rms_norm_eps).to(v.dtype)
+                    k = qk_norm(k, hd, tc.rms_norm_eps).to(v.dtype)
+                else:
+                    q = (
+                        rms_norm_fn(
+                            q.reshape(-1, hd),
+                            None,
+                            tc.rms_norm_eps,
+                            out_dtype=torch.float32,
+                        )
+                        .reshape(-1, q_size)
+                        .to(v.dtype)
+                    )
+                    k = (
+                        rms_norm_fn(
+                            k.reshape(-1, hd),
+                            None,
+                            tc.rms_norm_eps,
+                            out_dtype=torch.float32,
+                        )
+                        .reshape(-1, kv_size)
+                        .to(v.dtype)
+                    )
+                if theta > 0:
+                    _, _, cos_sin_cache = rope_tables[theta]
+                    q_2d = q.contiguous()
+                    k_2d = k.contiguous()
+                    torch.ops._C.rotary_embedding(
+                        positions, q_2d, k_2d, hd, cos_sin_cache, False
+                    )
+                    q = q_2d
+                    k = k_2d
+                q = q.reshape(num_tokens, num_heads, hd)
+                k = k.reshape(num_tokens, num_kv_heads, hd)
+                v = v.reshape(num_tokens, num_kv_heads, hd)
+                og = og.reshape(num_tokens, num_heads, hd)
             else:
                 q = _rms_norm_ref(
                     q.reshape(-1, hd), None, tc.rms_norm_eps, out_dtype=torch.bfloat16
@@ -590,46 +661,100 @@ def trainer_logprobs_muse_spark(
                 k = _rms_norm_ref(
                     k.reshape(-1, hd), None, tc.rms_norm_eps, out_dtype=torch.bfloat16
                 ).reshape(num_tokens, num_kv_heads, hd)
-            v = v.reshape(num_tokens, num_kv_heads, hd)
-            og = og.reshape(num_tokens, num_heads, hd)
-            if theta > 0:
-                cos, sin, cos_sin_cache = rope_tables[theta]
-                if use_cuda:
-                    q_2d = q.reshape(num_tokens, q_size).contiguous()
-                    k_2d = k.reshape(num_tokens, kv_size).contiguous()
-                    torch.ops._C.rotary_embedding(
-                        positions, q_2d, k_2d, hd, cos_sin_cache, False
-                    )
-                    q = q_2d.view(num_tokens, num_heads, hd)
-                    k = k_2d.view(num_tokens, num_kv_heads, hd)
-                else:
+                v = v.reshape(num_tokens, num_kv_heads, hd)
+                og = og.reshape(num_tokens, num_heads, hd)
+                if theta > 0:
+                    cos, sin, _ = rope_tables[theta]
                     q = _apply_rope_non_neox_fp32(q, cos[positions], sin[positions])
                     k = _apply_rope_non_neox_fp32(k, cos[positions], sin[positions])
 
-        sw = tc.sliding_window if tc.layer_types[i] == "sliding_attention" else None
-        if use_cuda and attn_backend == "FLASH_ATTN":
-            from vllm.platforms import current_platform
-            from vllm.vllm_flash_attn import flash_attn_varlen_func
+        if use_cuda:
+            if use_triton_attn:
+                from vllm.v1.attention.ops.triton_unified_attention import (
+                    unified_attention,
+                )
 
-            ver = fa_version or (3 if current_platform.is_device_capability(90) else 2)
-            attn_out = flash_attn_varlen_func(
-                q,
-                k,
-                v,
-                max_len,
-                cu_seqlens,
-                max_len,
-                cu_seqlens_k=cu_seqlens,
-                softmax_scale=attn_scale,
-                causal=True,
-                window_size=(sw - 1, 0) if sw is not None else (-1, -1),
-                num_splits=1,
-                fa_version=ver,
-            )
+                block_size = 16
+                blocks_per_seq = [(n + block_size - 1) // block_size for n in lens]
+                total_blocks = sum(blocks_per_seq)
+                max_blocks = max(blocks_per_seq)
+                k_cache = torch.zeros(
+                    (total_blocks, block_size, num_kv_heads, hd),
+                    dtype=k.dtype,
+                    device=device,
+                )
+                v_cache = torch.zeros_like(k_cache)
+                block_table = torch.zeros(
+                    (len(lens), max_blocks), dtype=torch.int32, device=device
+                )
+                blk_cursor = 0
+                tok_cursor = 0
+                for s_idx, (seq_len, n_blk) in enumerate(zip(lens, blocks_per_seq)):
+                    k_cache[blk_cursor : blk_cursor + n_blk].view(-1, num_kv_heads, hd)[
+                        :seq_len
+                    ].copy_(k[tok_cursor : tok_cursor + seq_len])
+                    v_cache[blk_cursor : blk_cursor + n_blk].view(-1, num_kv_heads, hd)[
+                        :seq_len
+                    ].copy_(v[tok_cursor : tok_cursor + seq_len])
+                    block_table[s_idx, :n_blk] = torch.arange(
+                        blk_cursor,
+                        blk_cursor + n_blk,
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    blk_cursor += n_blk
+                    tok_cursor += seq_len
+                seqused_k = torch.tensor(lens, dtype=torch.int32, device=device)
+                descale = torch.ones(
+                    (len(lens), num_kv_heads), dtype=torch.float32, device=device
+                )
+                attn_out = torch.empty_like(q)
+                unified_attention(
+                    q=q,
+                    k=k_cache,
+                    v=v_cache,
+                    out=attn_out,
+                    cu_seqlens_q=cu_seqlens,
+                    max_seqlen_q=max_len,
+                    seqused_k=seqused_k,
+                    max_seqlen_k=max_len,
+                    softmax_scale=attn_scale,
+                    causal=True,
+                    window_size=(sw - 1, 0) if sw is not None else (-1, -1),
+                    block_table=block_table,
+                    softcap=0.0,
+                    q_descale=None,
+                    k_descale=descale,
+                    v_descale=descale,
+                    use_td=False,
+                )
+            else:
+                from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+                ver = fa_version or (3 if is_hopper else 2)
+                fa_max_q = max_len
+                if envs.VLLM_BATCH_INVARIANT and ver == 3 and hd <= 64:
+                    fa_max_q = max(
+                        fa_max_q, max(2, 64 // (num_heads // num_kv_heads) + 1)
+                    )
+                attn_out = flash_attn_varlen_func(
+                    q,
+                    k,
+                    v,
+                    fa_max_q,
+                    cu_seqlens,
+                    max_len,
+                    cu_seqlens_k=cu_seqlens,
+                    softmax_scale=attn_scale,
+                    causal=True,
+                    window_size=(sw - 1, 0) if sw is not None else (-1, -1),
+                    num_splits=1,
+                    fa_version=ver,
+                )
         else:
             attn_out = _sdpa_causal_swa_ref(q, k, v, lens, attn_scale, sw)
 
-        # Per-head O-norm + sigmoid attention output gate (match model.py:1383-1398).
+        # Per-head O-norm + sigmoid output gate (match MuseSparkAttention.forward).
         if use_cuda:
             from vllm.models.muse_spark.nvidia.model import (
                 o_norm_sigmoid_gate,
@@ -641,10 +766,25 @@ def trainer_logprobs_muse_spark(
 
             attn_out = attn_out.reshape(-1, num_heads, hd)
             og_3d = og.reshape(-1, num_heads, hd)
+            o_norm_backend_args = (
+                {"backend": "cute"}
+                if envs.VLLM_BATCH_INVARIANT
+                and o_norm_sigmoid_gate is not None
+                and "backend"
+                in inspect.signature(supports_o_norm_sigmoid_gate).parameters
+                and "backend" in inspect.signature(o_norm_sigmoid_gate).parameters
+                else {}
+            )
             if o_norm_sigmoid_gate is not None and supports_o_norm_sigmoid_gate(
-                torch.bfloat16, hd
+                torch.bfloat16, hd, **o_norm_backend_args
             ):
-                o_norm_sigmoid_gate(attn_out, og_3d, tc.rms_norm_eps, enable_pdl=True)
+                o_norm_sigmoid_gate(
+                    attn_out,
+                    og_3d,
+                    tc.rms_norm_eps,
+                    enable_pdl=True,
+                    **o_norm_backend_args,
+                )
             else:
                 attn_out = rms_norm_gated(
                     attn_out, og_3d, None, None, "sigmoid", eps=tc.rms_norm_eps
@@ -801,7 +941,6 @@ def _run_vllm_rollout(
     max_tokens: int,
     batch_invariant: bool,
 ) -> list[tuple[list[int], torch.Tensor]]:
-    import vllm.envs as envs
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -810,7 +949,9 @@ def _run_vllm_rollout(
     os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     os.environ.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
 
-    attn_cfg: dict[str, Any] = {"backend": backend}
+    attn_cfg: dict[str, Any] = {}
+    if backend != "auto":
+        attn_cfg["backend"] = backend
     if fa_version is not None:
         attn_cfg["flash_attn_version"] = fa_version
 
@@ -837,7 +978,7 @@ def _run_vllm_rollout(
         assert_engine_bi_state(
             state,
             expect_bi=batch_invariant,
-            backend=backend,
+            backend=None if backend == "auto" else backend,
             fa_version=fa_version,
             precision="bf16",
         )
@@ -953,7 +1094,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=None)
     parser.add_argument(
-        "--backend", choices=["FLASH_ATTN", "TRITON_ATTN"], default="FLASH_ATTN"
+        "--backend",
+        choices=["auto", "FLASH_ATTN", "TRITON_ATTN"],
+        default="FLASH_ATTN",
     )
     parser.add_argument("--fa-version", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=16)
@@ -961,8 +1104,9 @@ def main() -> int:
     parser.add_argument(
         "--dual-norm-backend",
         choices=["triton", "auto"],
-        default="triton",
-        help="Residual dual-norm kernel: 'triton' (BI pinned) or 'auto' (mirror main).",
+        default="auto",
+        help="Residual dual-norm kernel: 'auto' (FlashInfer CuTeDSL on SM100, "
+        "Triton elsewhere; matches BI vLLM) or 'triton'.",
     )
     parser.add_argument(
         "--check-bi-off",
@@ -981,6 +1125,16 @@ def main() -> int:
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required (or pass --cpu-smoke for CPU check).")
+
+    fa_version = args.fa_version
+    if (
+        args.backend == "FLASH_ATTN"
+        and fa_version is None
+        and torch.cuda.get_device_capability()[0] == 9
+    ):
+        # On Hopper under BI, explicit FLASH_ATTN with FA3 is rejected for SWA
+        # layers (#70717); default to FA2 so standalone CLI runs succeed.
+        fa_version = 2
 
     rng = random.Random(args.seed)
     prompts = [
@@ -1001,7 +1155,7 @@ def main() -> int:
             model_dir,
             prompts,
             backend=args.backend,
-            fa_version=args.fa_version,
+            fa_version=fa_version,
             max_tokens=args.max_tokens,
             batch_invariant=True,
         )
@@ -1011,7 +1165,7 @@ def main() -> int:
             [toks for toks, _ in sampler_bi],
             device=torch.device("cuda"),
             attn_backend=args.backend,
-            fa_version=args.fa_version,
+            fa_version=fa_version,
             dual_norm_backend=args.dual_norm_backend,
         )
         ok_bi, line_bi = _format_parity_report(
@@ -1024,7 +1178,7 @@ def main() -> int:
                 model_dir,
                 prompts,
                 backend=args.backend,
-                fa_version=args.fa_version,
+                fa_version=fa_version,
                 max_tokens=args.max_tokens,
                 batch_invariant=False,
             )
@@ -1034,7 +1188,7 @@ def main() -> int:
                 [toks for toks, _ in sampler_off],
                 device=torch.device("cuda"),
                 attn_backend=args.backend,
-                fa_version=args.fa_version,
+                fa_version=fa_version,
                 dual_norm_backend=args.dual_norm_backend,
             )
             ok_off, line_off = _format_parity_report(

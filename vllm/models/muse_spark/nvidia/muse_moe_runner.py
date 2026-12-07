@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -202,7 +203,8 @@ class MusePostExpertFinalize:
         )
         self._tp_finalize_enabled = False
         if (
-            self.pre_norm_all_reduce
+            not envs.VLLM_BATCH_INVARIANT
+            and self.pre_norm_all_reduce
             and norm.hidden_size == 4096
             and moe_config.experts_per_token == 8
             and moe_config.in_dtype == torch.bfloat16
@@ -224,6 +226,8 @@ class MusePostExpertFinalize:
 
     def _create_all_reduce(self, moe_config: FusedMoEConfig):
         """Workspace to fuse the EP combine all-reduce into the finalize."""
+        if envs.VLLM_BATCH_INVARIANT:
+            return None
         pc = moe_config.moe_parallel_config
         norm = self._norm
         # Only the late all-reduce of replicated-token EP partials: TP partials
@@ -380,7 +384,8 @@ class MusePostExpertFinalize:
     ) -> bool:
         norm = self._norm
         return (
-            self._tp_finalize_enabled
+            not envs.VLLM_BATCH_INVARIANT
+            and self._tp_finalize_enabled
             and num_tokens <= 8192
             and top_k == 8
             and rows.dtype == torch.bfloat16
@@ -610,6 +615,15 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         quant_config: ModelOptNvFp4Config,
         moe_config: FusedMoEConfig,
     ) -> None:
+        if envs.VLLM_BATCH_INVARIANT:
+            raise NotImplementedError(
+                "Muse Spark ModelOpt NVFP4 MoE does not yet support "
+                "VLLM_BATCH_INVARIANT=1 (FLASHINFER_TRTLLM and Marlin are not "
+                "batch invariant, and VLLM_CUTLASS does not implement Muse "
+                "Spark's post-expert norm hook). Use BF16 (--moe-backend auto) "
+                "or online FP8 (quantization_config={'moe': 'fp8_per_channel'}) "
+                "under VLLM_BATCH_INVARIANT=1."
+            )
         super().__init__(quant_config, moe_config)
         self.use_route_major = (
             self.nvfp4_backend == NvFp4MoeBackend.MARLIN
@@ -792,7 +806,16 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
     muse_post_expert_finalize: MusePostExpertFinalize
 
     def __init__(self, moe: FusedMoEConfig) -> None:
-        self.use_route_major = current_platform.is_device_capability_family(90)
+        if envs.VLLM_BATCH_INVARIANT and moe.moe_backend not in ("auto", "triton"):
+            raise NotImplementedError(
+                "Muse Spark BF16 MoE under VLLM_BATCH_INVARIANT=1 only "
+                "supports TritonExperts (--moe-backend auto or triton); got "
+                f"moe_backend={moe.moe_backend!r}."
+            )
+        self.use_route_major = (
+            current_platform.is_device_capability_family(90)
+            or envs.VLLM_BATCH_INVARIANT
+        )
         if self.use_route_major:
             _validate_route_major_deployment(moe)
             FusedMoEMethodBase.__init__(self, moe)
@@ -882,6 +905,15 @@ class MuseSparkFp8FusedMoE(Fp8PtpcOnlineMoEMethod):
         layer.w2_weight.weight_loader = _reject_direct_reload
 
 
+_ONLINE_NVFP4_BI_ERROR = (
+    "Muse Spark online nvfp4_per_token MoE does not support "
+    "VLLM_BATCH_INVARIANT=1 (requires non-batch-invariant FlashInfer TRT-LLM "
+    "experts). Use BF16 (--moe-backend auto) or online FP8 "
+    "(quantization_config={'moe': 'fp8_per_channel'}) under "
+    "VLLM_BATCH_INVARIANT=1."
+)
+
+
 class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
     """Consolidated-tensor experts with the NVFP4 / FP8 / BF16 quant methods."""
 
@@ -912,8 +944,24 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
         # MuseSpark NVFP4 keeps layers 0 and 61 in BF16; online quantization
         # targets may still quantize them.
         if quant_config is not None:
+            online_cfg = getattr(quant_config, "online_quantization_config", None)
+            if (
+                envs.VLLM_BATCH_INVARIANT
+                and online_cfg is not None
+                and (
+                    resolved_online := online_cfg.resolve_quant_method_cls(
+                        type(self), prefix
+                    )
+                )
+                and resolved_online[-1] is Nvfp4OnlineMoEMethod
+            ):
+                raise NotImplementedError(_ONLINE_NVFP4_BI_ERROR)
             quant_method = resolve_quant_method(quant_config, self, prefix)
             if isinstance(quant_method, OnlineMoEMethodBase):
+                if envs.VLLM_BATCH_INVARIANT and isinstance(
+                    quant_method, Nvfp4OnlineMoEMethod
+                ):
+                    raise NotImplementedError(_ONLINE_NVFP4_BI_ERROR)
                 # Muse normalizes each expert's output before the top-k sum, so
                 # its experts must stop after GEMM2 and call `post_gemm2_hook`.
                 # Backends that finalize inside the kernel would skip the norm

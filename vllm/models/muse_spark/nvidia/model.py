@@ -168,6 +168,16 @@ logger = init_logger(__name__)
 _FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT = (
     "post_weight" in inspect.signature(supports_gated_residual_next_rmsnorm).parameters
 )
+_FLASHINFER_DUAL_NORM_HAS_BACKEND = (
+    gated_residual_next_rmsnorm is not None
+    and "backend" in inspect.signature(supports_gated_residual_next_rmsnorm).parameters
+    and "backend" in inspect.signature(gated_residual_next_rmsnorm).parameters
+)
+_FLASHINFER_O_NORM_GATE_HAS_BACKEND = (
+    o_norm_sigmoid_gate is not None
+    and "backend" in inspect.signature(supports_o_norm_sigmoid_gate).parameters
+    and "backend" in inspect.signature(o_norm_sigmoid_gate).parameters
+)
 _ROUTER_MULTI_STREAM_TOKEN_THRESHOLD = 256
 # Decode-sized batches only; prefill keeps the replicated projections.
 _SHARDED_PROJECTION_MAX_TOKENS = 256
@@ -308,11 +318,20 @@ def norm_residual_then_norm(
     )
     pre_weight = pre_norm.weight
     post_weight_args = {"post_weight": post_norm.weight} if post_norm.has_weight else {}
+    # Under BI, pin FlashInfer to CuTeDSL (fixed cluster reduction independent
+    # of row count, avoiding Cake row-window switching) and skip the 1024-token
+    # switch to Triton so all token counts match small-batch eager.
+    dual_norm_backend_args: dict[str, Any] = (
+        {"backend": "cute"}
+        if envs.VLLM_BATCH_INVARIANT and _FLASHINFER_DUAL_NORM_HAS_BACKEND
+        else {}
+    )
     if (
         can_fuse_boundary
         and gated_residual_next_rmsnorm is not None
         and (
-            router_input is not None
+            envs.VLLM_BATCH_INVARIANT
+            or router_input is not None
             or branch.shape[0] < _FLASHINFER_DUAL_NORM_MAX_TOKENS
             or not supports_norm_residual_norm(branch, stream)
         )
@@ -325,6 +344,7 @@ def norm_residual_then_norm(
             connection.alpha,
             connection.beta,
             **post_weight_args,
+            **dual_norm_backend_args,
         )
     ):
         if router_input is not None and HAS_ROUTER_OUTPUT:
@@ -358,6 +378,7 @@ def norm_residual_then_norm(
             next_gain_center=pre_norm.fused_gain_center,
             enable_pdl=True,
             **post_weight_args,
+            **dual_norm_backend_args,
             **(
                 {"post_gain_center": post_norm.fused_gain_center}
                 if post_norm.has_weight
@@ -424,6 +445,15 @@ class MuseSparkMoE(nn.Module):
         self.num_experts = config.num_local_experts
         parallel_config = vllm_config.parallel_config
         mega_backend = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        if mega_backend and envs.VLLM_BATCH_INVARIANT:
+            raise NotImplementedError(
+                "Muse Spark MegaMoE / HybridMoE (--moe-backend "
+                "deep_gemm_mega_moe) is not batch invariant (DeepGEMM MegaMoE "
+                "and TRT-LLM decode experts do not support "
+                "VLLM_BATCH_INVARIANT=1). Use --moe-backend auto with BF16 or "
+                "online FP8 (quantization_config={'moe': 'fp8_per_channel'}) "
+                "under VLLM_BATCH_INVARIANT=1."
+            )
         layer_is_nvfp4 = isinstance(
             quant_config, ModelOptNvFp4Config
         ) and not quant_config.is_layer_excluded(f"{prefix}.experts")
@@ -459,7 +489,11 @@ class MuseSparkMoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.n_shared_experts = config.num_shared_experts
 
-        self.fp32_router_input = torch.backends.cuda.matmul.allow_tf32
+        self.fp32_router_input = (
+            False
+            if envs.VLLM_BATCH_INVARIANT
+            else torch.backends.cuda.matmul.allow_tf32
+        )
         if self.fp32_router_input and not HAS_ROUTER_OUTPUT:
             raise RuntimeError(
                 "FP32 router input requires FlashInfer dual-norm router output"
@@ -817,7 +851,8 @@ class MuseSparkMoE(nn.Module):
     def _can_fuse_megamoe_inputs(self, hidden_states: torch.Tensor) -> bool:
         norm = self.pre_expert_norm
         return (
-            self.is_nvfp4_mega_moe
+            not envs.VLLM_BATCH_INVARIANT
+            and self.is_nvfp4_mega_moe
             and self.pooler is not None
             and norm is not None
             and hidden_states.dtype == torch.bfloat16
@@ -1142,8 +1177,16 @@ class MuseSparkAttention(nn.Module):
         )
         self.fuse_o_norm_gate = self.use_o_norm and self.use_o_gate
         self.rms_norm_eps = config.rms_norm_eps
+        # Under BI, pin FlashInfer to CuTeDSL to avoid Cake token-count windows.
+        self._o_norm_gate_kwargs: dict[str, Any] = (
+            {"backend": "cute"}
+            if envs.VLLM_BATCH_INVARIANT and _FLASHINFER_O_NORM_GATE_HAS_BACKEND
+            else {}
+        )
         self.cute_o_norm_gate = self.fuse_o_norm_gate and supports_o_norm_sigmoid_gate(
-            torch.get_default_dtype(), self.head_dim
+            torch.get_default_dtype(),
+            self.head_dim,
+            **self._o_norm_gate_kwargs,
         )
 
         self.scale_query_by = (
@@ -1283,7 +1326,8 @@ class MuseSparkAttention(nn.Module):
     def can_fuse_sp_gather(self, x: torch.Tensor) -> bool:
         """Whether the sequence all-gather can be fused into the QKV GEMM."""
         return (
-            isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            not envs.VLLM_BATCH_INVARIANT
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
             and self.qkv_proj.bias is None
             and can_sp_all_gather_matmul(x, self.qkv_proj.weight)
         )
@@ -1386,7 +1430,13 @@ class MuseSparkAttention(nn.Module):
             og = og.reshape(-1, self.num_heads, self.head_dim)
             if self.cute_o_norm_gate:
                 assert o_norm_sigmoid_gate is not None
-                o_norm_sigmoid_gate(attn_output, og, self.rms_norm_eps, enable_pdl=True)
+                o_norm_sigmoid_gate(
+                    attn_output,
+                    og,
+                    self.rms_norm_eps,
+                    enable_pdl=True,
+                    **self._o_norm_gate_kwargs,
+                )
             else:
                 attn_output = rms_norm_gated(
                     attn_output,
@@ -1692,7 +1742,8 @@ class MuseSparkDecoderLayer(nn.Module):
 
     def _fuses_attn_all_reduce(self, num_tokens: int) -> bool:
         return (
-            self.all_reduce_dual_norm is not None
+            not envs.VLLM_BATCH_INVARIANT
+            and self.all_reduce_dual_norm is not None
             and num_tokens <= _FUSED_ATTN_ALL_REDUCE_MAX_TOKENS
             and _uses_flashinfer_dual_norm(
                 self.post_attn_norm,
@@ -1751,7 +1802,7 @@ class MuseSparkModel(LlamaModel):
         self._configure_column_gather()
         self._configure_pooler_gather()
         self._configure_attn_all_reduce()
-        if self.is_sequence_parallel:
+        if self.is_sequence_parallel and not envs.VLLM_BATCH_INVARIANT:
             from vllm.models.muse_spark.nvidia.ops.gemm_rs import (
                 maybe_create_gemm_rs,
             )
@@ -1822,6 +1873,8 @@ class MuseSparkModel(LlamaModel):
 
     def _configure_attn_all_reduce(self) -> None:
         """Fuse the o_proj all-reduce into the attention -> FFN boundary."""
+        if envs.VLLM_BATCH_INVARIANT:
+            return
         layers = [
             layer
             for layer in islice(self.layers, self.start_layer, self.end_layer)

@@ -694,6 +694,9 @@ def engine_bi_state(worker) -> dict[str, Any]:
         "layer_use_rope": layer_use_rope,
         "moe_layers": moe_layers,
         "dspark_active": speculator is not None,
+        "adaptive_verification_active": (
+            getattr(worker.model_runner, "adaptive_verification", None) is not None
+        ),
         "dspark_fused_context_norms": (
             getattr(draft_inner, "_fused_context_norms", None) is not None
             if draft_inner is not None
@@ -711,7 +714,7 @@ def assert_engine_bi_state(
     state: dict[str, Any],
     *,
     expect_bi: bool,
-    backend: str,
+    backend: str | None,
     fa_version: int | None,
     precision: str,
     expect_dspark: bool = False,
@@ -737,20 +740,33 @@ def assert_engine_bi_state(
         assert state["allow_tf32"] is False, (
             f"engine core allow_tf32={state['allow_tf32']}, expected False"
         )
-        if backend == "FLASH_ATTN":
+        if backend is None:
+            # On Hopper with default FA3, automatic selection puts
+            # full-attention layers on FA3 (with batch_invariant_min_seqlen_q)
+            # and SWA layers (plus all DSpark draft SWA layers) on TRITON_ATTN.
+            # With explicit fa_version=2, all layers stay on FLASH_ATTN-fa2.
+            if is_hopper and fa_version != 2:
+                expected_attn = ["FLASH_ATTN-fa3", "TRITON_ATTN"]
+                expected_draft_attn = ["TRITON_ATTN"]
+            else:
+                expected_attn = ["FLASH_ATTN-fa2"]
+                expected_draft_attn = ["FLASH_ATTN-fa2"]
+        elif backend == "FLASH_ATTN":
             ver = fa_version or (3 if is_hopper else 2)
             expected_attn = [f"FLASH_ATTN-fa{ver}"]
+            expected_draft_attn = expected_attn
         else:
             expected_attn = [backend]
+            expected_draft_attn = expected_attn
         assert state["attn_backends"] == expected_attn, (
             f"engine core attn_backends={state['attn_backends']}, "
             f"expected {expected_attn}"
         )
         if expect_dspark:
             assert state["dspark_active"] is True, "DSpark speculator not active"
-            assert state["draft_attn_backends"] == expected_attn, (
+            assert state["draft_attn_backends"] == expected_draft_attn, (
                 f"draft attn_backends={state['draft_attn_backends']}, "
-                f"expected {expected_attn}"
+                f"expected {expected_draft_attn}"
             )
     else:
         assert state["attn_backends"], "no target attention layers found in engine"
@@ -785,9 +801,9 @@ def assert_engine_bi_state(
             assert m["quant_method"] == "MuseSparkUnquantizedFusedMoE", (
                 f"layer {idx}: expected MuseSparkUnquantizedFusedMoE, got {m}"
             )
-            if is_hopper and check_moe_bi:
+            if expect_bi and check_moe_bi:
                 assert m["experts_cls"] == "TritonExperts" and m["supports_bi"], (
-                    f"layer {idx}: Hopper BF16 must run BI TritonExperts, got {m}"
+                    f"layer {idx}: BF16 under BI must run BI TritonExperts, got {m}"
                 )
     elif precision == "nvfp4" and expect_bi and check_moe_bi:
         for idx, m in enumerate(state["moe_layers"]):

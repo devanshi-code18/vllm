@@ -61,8 +61,11 @@ skip_unsupported = pytest.mark.skipif(
 )
 
 # Defined directly (independent of VLLM_TEST_MODEL in tests/v1/determinism/utils.py).
-MUSE_ATTN_BACKENDS = (
-    ["FLASH_ATTN", "TRITON_ATTN"]
+# Automatic selection (None) puts Hopper full-NoPE layers on FA3 (with
+# batch_invariant_min_seqlen_q) and Hopper SWA layers on TRITON_ATTN (#70717),
+# and selects FLASH_ATTN-fa2 on Blackwell/Ampere.
+MUSE_ATTN_BACKENDS: list[str | None] = (
+    [None, "TRITON_ATTN"]
     if (IS_CUDA and current_platform.has_device_capability(80))
     else []
 )
@@ -91,14 +94,6 @@ class BatchInvarianceMismatch(AssertionError):
 
 class BatchInvarianceBackendError(AssertionError):
     """Engine started under BI with a non-BI MoE backend."""
-
-
-class NVFP4BIStartupFailure(AssertionError):
-    """NVFP4 engine failed at startup under VLLM_BATCH_INVARIANT=1."""
-
-
-class Float32PrecisionStartupFailure(AssertionError):
-    """Engine failed at startup under VLLM_FLOAT32_MATMUL_PRECISION=high + BI."""
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +178,7 @@ def _spec_decode_num_drafts(llm: LLM) -> float:
 def _build_llm(
     model_dir: Path,
     *,
-    backend: str,
+    backend: str | None,
     fa_version: int | None,
     chunked: bool,
     max_num_seqs: int = MAX_NUM_SEQS,
@@ -194,7 +189,7 @@ def _build_llm(
     disable_log_stats: bool = True,
     speculative_config: dict[str, Any] | None = None,
 ) -> LLM:
-    attention_config: dict[str, Any] = {"backend": backend}
+    attention_config: dict[str, Any] = {"backend": backend} if backend else {}
     if fa_version is not None:
         attention_config["flash_attn_version"] = fa_version
     kwargs: dict[str, Any] = {
@@ -223,64 +218,6 @@ def _build_llm(
     if speculative_config is not None:
         kwargs["speculative_config"] = speculative_config
     return LLM(**kwargs)
-
-
-# ---------------------------------------------------------------------------
-# Known breaks on upstream/main (strict xfails narrowed to exact failure class)
-# ---------------------------------------------------------------------------
-
-
-def _known_bitwise_xfail(
-    precision: str,
-    backend: str,
-    fa_version: int | None,
-    chunked: bool,
-    case: str,
-) -> str | None:
-    """Return the strict-xfail reason for proven breaks on `main`, else None.
-
-    Every marker is applied with `strict=True, raises=BatchInvarianceMismatch`
-    so any non-mismatch error still fails and any unexpected pass forces marker
-    removal. Empirically verified on both B200 (SM100) and H100 (SM90):
-    - On SM100, both `bf16` and `fp8_per_channel` pass `0/N` for `T <= 450`
-      (`chunked` budget 197, `decode_vs_prefill` `T <= 315`) and drift for
-      `whole` `bs3/8/64` and `prefix_*` (`T > 512`).
-    - On SM90 default `FLASH_ATTN` (FA3), `chunked`, `prefix_*`,
-      `decode_vs_prefill`, and mixed-step `whole-bs64` deterministically break
-      (`#70717` / `flash-attention#231`), while `whole-bs3/8` stay in a single
-      FA3 tile regime and pass.
-    """
-    if IS_BLACKWELL and not chunked and case != "decode_vs_prefill":
-        if precision == "bf16":
-            return (
-                "Muse Spark BI (C/E2/M1/M2/M4): MuseSparkUnquantizedFusedMoE "
-                "on SM100/103 overwrites TritonExperts with non-BI "
-                "TrtLlmBf16ExpertsMonolithic (muse_moe_runner.py:805-808) and "
-                "width-8192 norms drift past T>512"
-            )
-        if precision == "fp8_per_channel":
-            return (
-                "Muse Spark BI (E2/M1/M2/M4): SM100 width-8192 FlashInfer "
-                "auto norms / T=1024 dual-norm switch drift past T>512 even "
-                "with BI TritonExperts (model.py:316,1389)"
-            )
-    if (
-        IS_HOPPER
-        and backend == "FLASH_ATTN"
-        and fa_version is None
-        and (
-            chunked
-            or case == "bs64"
-            or case.startswith("prefix_")
-            or case == "decode_vs_prefill"
-        )
-    ):
-        return (
-            "Muse Spark BI (D, #70717 / flash-attention#231): Hopper FA3 "
-            "head_dim=64 GQA=8 switches 1-WG/2-WG & causal variants at "
-            "max_seqlen_q*8<=64 across all layers plus SWA chunk-start drift"
-        )
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -318,19 +255,19 @@ def _engine_params():
     precisions = ["bf16"]
     if SUPPORTS_FP8:
         precisions.append("fp8_per_channel")
-    entries: list[tuple[str, str, int | None, bool]] = []
+    entries: list[tuple[str, str | None, int | None, bool]] = []
     for precision in precisions:
         for backend in MUSE_ATTN_BACKENDS:
             for chunked in (False, True):
                 entries.append((precision, backend, None, chunked))
-    if IS_HOPPER and "FLASH_ATTN" in MUSE_ATTN_BACKENDS:
+    if IS_HOPPER and MUSE_ATTN_BACKENDS:
         for chunked in (False, True):
             entries.append(("bf16", "FLASH_ATTN", 2, chunked))
     return [
         pytest.param(
             (precision, backend, fa_version, chunked),
             id=(
-                f"{precision}-{backend}"
+                f"{precision}-{backend or 'auto'}"
                 f"{f'-fa{fa_version}' if fa_version else ''}-"
                 f"{'chunked' if chunked else 'whole'}"
             ),
@@ -514,6 +451,419 @@ def test_tiny_checkpoint_weight_mapping_matches_omni_and_modelopt(tmp_path):
     assert "model.layers.0.feed_forward.experts.w13_weight_scale" not in mapped
 
 
+@pytest.mark.parametrize("precision", ["high", "medium"])
+def test_float32_matmul_precision_rejected_at_config_time_under_bi(
+    precision: str, monkeypatch: pytest.MonkeyPatch
+):
+    """VLLM_FLOAT32_MATMUL_PRECISION=high|medium + VLLM_BATCH_INVARIANT=1 must
+    fail closed at VllmConfig construction instead of crashing in PyTorch's
+    Context.cpp allow_tf32 consistency check (M8)."""
+    from vllm.config import VllmConfig
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(envs, "VLLM_FLOAT32_MATMUL_PRECISION", precision)
+    with pytest.raises(ValueError, match="VLLM_FLOAT32_MATMUL_PRECISION"):
+        VllmConfig()
+
+    # Default precision ("highest") under BI and non-BI with high/medium both succeed.
+    monkeypatch.setattr(envs, "VLLM_FLOAT32_MATMUL_PRECISION", "highest")
+    VllmConfig()
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(envs, "VLLM_FLOAT32_MATMUL_PRECISION", precision)
+    VllmConfig()
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_speculative_config_disables_adaptive_verification_under_bi(
+    tmp_path, batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Under BI, SpeculativeConfig disables enable_adaptive_verification to use
+    fixed-length verification; default mode preserves enable_adaptive_verification."""
+    from vllm.config import ParallelConfig, SpeculativeConfig
+    from vllm.engine.arg_utils import EngineArgs
+
+    spec_small = TinyMuseSparkSpec(
+        hidden_size=512,
+        moe_hidden_size=256,
+        moe_intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        vocab_size=512,
+    )
+    target_dir = save_tiny_muse_spark_checkpoint(tmp_path / "target", spec=spec_small)
+    draft_dir = save_tiny_dspark_checkpoint(tmp_path / "draft", target_spec=spec_small)
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    target_cfg = EngineArgs(
+        model=str(target_dir),
+        dtype="bfloat16",
+        max_model_len=512,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+    ).create_model_config()
+    spec_cfg = SpeculativeConfig(
+        method="dspark",
+        model=str(draft_dir),
+        num_speculative_tokens=7,
+        num_speculative_tokens_per_batch_size=[(1, 4, 7), (5, 16, 3)],
+        draft_sample_method="probabilistic",
+        rejection_sample_method="block",
+        enable_adaptive_verification=True,
+        target_model_config=target_cfg,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert spec_cfg.enable_adaptive_verification is (not batch_invariant)
+    if batch_invariant:
+        assert spec_cfg.num_speculative_tokens_per_batch_size is None
+    else:
+        assert spec_cfg.num_speculative_tokens_per_batch_size == [
+            (1, 4, 7),
+            (5, 16, 3),
+        ]
+
+
+def test_muse_spark_megamoe_fails_closed_under_bi(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """MuseSparkMoE refuses --moe-backend deep_gemm_mega_moe under BI with an
+    actionable error instead of silently instantiating MegaMoE/HybridMoE."""
+    from vllm.config import KernelConfig, ParallelConfig, VllmConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.muse_spark.nvidia import model as muse_model
+
+    spec_small = TinyMuseSparkSpec(
+        hidden_size=512,
+        moe_hidden_size=256,
+        moe_intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        vocab_size=512,
+    )
+    ckpt_dir = save_tiny_muse_spark_checkpoint(tmp_path / "bf16", spec=spec_small)
+    model_cfg = EngineArgs(
+        model=str(ckpt_dir),
+        dtype="bfloat16",
+        max_model_len=512,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+    ).create_model_config()
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(muse_model, "get_tensor_model_parallel_world_size", lambda: 1)
+    vllm_cfg = VllmConfig(
+        model_config=model_cfg,
+        parallel_config=ParallelConfig(enable_expert_parallel=True),
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"MegaMoE.*VLLM_BATCH_INVARIANT=1.*fp8_per_channel",
+    ):
+        muse_model.MuseSparkMoE(vllm_cfg, layer_idx=0, prefix="model.layers.0.ffn")
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_muse_spark_triton_norm_launch_configs_bi_vs_default(
+    batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Triton fused_rmsnorm_fwd (residual=True) and SM100 _norm_residual_norm
+    launch configs must be independent of T (including CUDA-graph padded sizes)
+    under BI and byte-identical to main in default mode."""
+    import vllm.models.muse_spark.common.ops.fused_rmsnorm as rms_mod
+    from vllm.utils.math_utils import cdiv, next_power_of_2
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr(rms_mod, "postnorm_gated_residual", None)
+    if not hasattr(rms_mod.triton, "next_power_of_2"):
+        monkeypatch.setattr(
+            rms_mod.triton, "next_power_of_2", next_power_of_2, raising=False
+        )
+    if not hasattr(rms_mod.triton, "cdiv"):
+        monkeypatch.setattr(rms_mod.triton, "cdiv", cdiv, raising=False)
+    monkeypatch.setattr(
+        type(current_platform),
+        "is_device_capability",
+        lambda _self, cap: cap == 100,
+    )
+    monkeypatch.setattr(type(current_platform), "is_cuda", lambda _self: False)
+    monkeypatch.setattr(type(current_platform), "is_rocm", lambda _self: False)
+
+    rmsnorm_calls: list[tuple[int, int, bool, int]] = []
+    dual_calls: list[tuple[int, int, int]] = []
+
+    class _CaptureRms:
+        def __getitem__(self, _grid):
+            def _launch(*_args, **kwargs):
+                rmsnorm_calls.append(
+                    (
+                        kwargs["bD"],
+                        kwargs["bT"],
+                        kwargs["SINGLE_TILE"],
+                        kwargs["num_warps"],
+                    )
+                )
+
+            return _launch
+
+    class _CaptureDual:
+        def __getitem__(self, _grid):
+            def _launch(*_args, **kwargs):
+                dual_calls.append((kwargs["bD"], kwargs["bT"], kwargs["num_warps"]))
+
+            return _launch
+
+    monkeypatch.setattr(rms_mod, "_rmsnorm_fwd_kernel", _CaptureRms())
+    monkeypatch.setattr(rms_mod, "_norm_residual_norm_fwd_kernel", _CaptureDual())
+    monkeypatch.setattr(rms_mod, "supports_norm_residual_norm", lambda *_a: True)
+
+    token_counts = (1, 8, 64, 128, 255, 256, 1024, 2048, 8192, 9700)
+    w = torch.zeros(8192, dtype=torch.bfloat16)
+    alpha = torch.ones(8192, dtype=torch.float32)
+    beta = torch.ones(8192, dtype=torch.float32)
+    for t in token_counts:
+        branch = torch.empty((t, 8192), dtype=torch.bfloat16)
+        stream = torch.empty((t, 8192), dtype=torch.float32)
+        rms_mod.fused_rmsnorm_fwd(
+            branch,
+            w,
+            1e-5,
+            gain_center=1.0,
+            residual_stream=stream,
+            alpha=alpha,
+            beta=beta,
+        )
+        rms_mod.fused_norm_residual_norm_fwd(
+            branch,
+            stream,
+            None,
+            w,
+            1e-8,
+            1e-5,
+            alpha=alpha,
+            beta=beta,
+            pre_gain_center=1.0,
+            out_dtype=torch.bfloat16,
+        )
+
+    if batch_invariant:
+        # Every token count matches T=1 eager: single-tile bD=8192 and (1, 32).
+        assert rmsnorm_calls == [(8192, 1, True, 16)] * len(token_counts)
+        assert dual_calls == [(8192, 1, 32)] * len(token_counts)
+    else:
+        expected_rms = [
+            (2048, 4, False, 8)
+            if t >= 2048
+            else ((4096, 2, False, 8) if t >= 128 else (8192, 1, True, 16))
+            for t in token_counts
+        ]
+        expected_dual = [
+            (8192, 2, 8) if t >= 256 else (8192, 1, 32) for t in token_counts
+        ]
+        assert rmsnorm_calls == expected_rms
+        assert dual_calls == expected_dual
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_muse_spark_model_thresholds_pinned_under_bi_and_default_unchanged(
+    batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """All NVIDIA Muse Spark batch-size thresholds (1024 dual-norm, FlashInfer
+    backend='auto', 48 attn all-reduce, 256 MegaMoE quant, 1024 SP AG+matmul,
+    o_norm_sigmoid_gate) pick one path independent of num_tokens under BI and
+    stay byte-identical to main when BI is off."""
+    from types import SimpleNamespace
+
+    import vllm.models.muse_spark.nvidia.model as muse_model
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+
+    # 1. norm_residual_then_norm (1024 threshold + FlashInfer backend='auto').
+    fi_calls: list[tuple[int, str]] = []
+    triton_calls: list[int] = []
+
+    def fake_supports(
+        branch, stream, pre_w, alpha, beta, *, post_weight=None, backend="auto"
+    ):
+        return True
+
+    def fake_fi(
+        branch,
+        stream,
+        pre_w,
+        alpha,
+        beta,
+        *,
+        post_eps,
+        next_eps,
+        next_gain_center,
+        enable_pdl=True,
+        post_weight=None,
+        post_gain_center=0.0,
+        backend="auto",
+    ):
+        fi_calls.append((branch.shape[0], backend))
+        return torch.empty_like(stream), torch.empty_like(branch)
+
+    def fake_triton(branch, stream, *_args, **_kwargs):
+        triton_calls.append(branch.shape[0])
+        return torch.empty_like(branch), torch.empty_like(stream)
+
+    monkeypatch.setattr(
+        muse_model, "supports_gated_residual_next_rmsnorm", fake_supports
+    )
+    monkeypatch.setattr(muse_model, "gated_residual_next_rmsnorm", fake_fi)
+    monkeypatch.setattr(muse_model, "_FLASHINFER_DUAL_NORM_HAS_POST_WEIGHT", True)
+    monkeypatch.setattr(muse_model, "_FLASHINFER_DUAL_NORM_HAS_BACKEND", True)
+    monkeypatch.setattr(muse_model, "supports_norm_residual_norm", lambda *_a: True)
+    monkeypatch.setattr(muse_model, "fused_norm_residual_norm_fwd", fake_triton)
+
+    post_norm = muse_model.MuseSparkRMSNorm(
+        hidden_size=8192, eps=1e-8, has_weight=False
+    )
+    pre_norm = muse_model.MuseSparkRMSNorm(hidden_size=8192, eps=1e-5, has_weight=True)
+    conn = muse_model.MuseSparkNormPreservingResidualConnection(dim=8192)
+    conn.materialize_coefficients()
+
+    for t in (1, 48, 256, 1023, 1024, 4096):
+        stream = muse_model.MuseSparkResidualStream(
+            stream=torch.empty((t, 8192), dtype=torch.float32),
+            branch=torch.empty((t, 8192), dtype=torch.bfloat16),
+            post_norm=post_norm,
+            connection=conn,
+        )
+        muse_model.norm_residual_then_norm(stream, pre_norm, out_dtype=torch.bfloat16)
+
+    if batch_invariant:
+        assert fi_calls == [(t, "cute") for t in (1, 48, 256, 1023, 1024, 4096)]
+        assert triton_calls == []
+    else:
+        assert fi_calls == [(t, "auto") for t in (1, 48, 256, 1023)]
+        assert triton_calls == [1024, 4096]
+
+    # 2. _fuses_attn_all_reduce (48), _can_fuse_megamoe_inputs (256),
+    #    can_fuse_sp_gather (1024).
+    layer = object.__new__(muse_model.MuseSparkDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.all_reduce_dual_norm = object()
+    layer.post_attn_norm = post_norm
+    layer.add_attn = conn
+    layer.pre_ffn_norm = pre_norm
+    layer.default_dtype = torch.bfloat16
+
+    moe = object.__new__(muse_model.MuseSparkMoE)
+    torch.nn.Module.__init__(moe)
+    moe.is_nvfp4_mega_moe = True
+    moe.pooler = object()
+    moe.pre_expert_norm = muse_model.MuseSparkRMSNorm(hidden_size=4096, has_weight=True)
+
+    attn = object.__new__(muse_model.MuseSparkAttention)
+    torch.nn.Module.__init__(attn)
+    attn.qkv_proj = SimpleNamespace(
+        quant_method=UnquantizedLinearMethod(),
+        bias=None,
+        weight=torch.empty((64, 64), dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(
+        muse_model,
+        "can_sp_all_gather_matmul",
+        lambda x, _w: x.shape[0] >= 1024,
+    )
+
+    if batch_invariant:
+        for t in (1, 48, 49, 256):
+            assert layer._fuses_attn_all_reduce(t) is False
+        for t in (1, 256, 257):
+            assert (
+                moe._can_fuse_megamoe_inputs(
+                    torch.empty((t, 4096), dtype=torch.bfloat16)
+                )
+                is False
+            )
+        for t in (1, 1024, 2048):
+            assert (
+                attn.can_fuse_sp_gather(torch.empty((t, 64), dtype=torch.bfloat16))
+                is False
+            )
+    else:
+        assert layer._fuses_attn_all_reduce(48) is True
+        assert layer._fuses_attn_all_reduce(49) is False
+        assert (
+            moe._can_fuse_megamoe_inputs(torch.empty((256, 4096), dtype=torch.bfloat16))
+            is True
+        )
+        assert (
+            moe._can_fuse_megamoe_inputs(torch.empty((257, 4096), dtype=torch.bfloat16))
+            is False
+        )
+        assert (
+            attn.can_fuse_sp_gather(torch.empty((1023, 64), dtype=torch.bfloat16))
+            is False
+        )
+        assert (
+            attn.can_fuse_sp_gather(torch.empty((1024, 64), dtype=torch.bfloat16))
+            is True
+        )
+
+    # 3. o_norm_sigmoid_gate backend pinning via real MuseSparkAttention.__init__.
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    supports_calls: list[dict[str, Any]] = []
+
+    def fake_supports_o_norm(dtype, head_dim, **kwargs):
+        supports_calls.append({"dtype": dtype, "head_dim": head_dim, **kwargs})
+        return True
+
+    monkeypatch.setattr(muse_model, "o_norm_sigmoid_gate", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        muse_model, "supports_o_norm_sigmoid_gate", fake_supports_o_norm
+    )
+    monkeypatch.setattr(muse_model, "_FLASHINFER_O_NORM_GATE_HAS_BACKEND", True)
+    monkeypatch.setattr(muse_model, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(muse_model, "get_rope", lambda **_kw: None)
+    monkeypatch.setattr(muse_model, "supports_qk_norm", lambda *_a: False)
+    monkeypatch.setattr(muse_model, "supports_fused_kv_insert", lambda *_a: False)
+    monkeypatch.setattr(muse_model, "Attention", lambda *_a, **_kw: torch.nn.Identity())
+    monkeypatch.setattr(
+        muse_model,
+        "MuseSparkQKVOGateParallelLinear",
+        lambda *_a, **_kw: torch.nn.Identity(),
+    )
+    monkeypatch.setattr(
+        muse_model, "RowParallelLinear", lambda *_a, **_kw: torch.nn.Identity()
+    )
+
+    tiny_cfg = build_tiny_muse_spark_config(
+        TinyMuseSparkSpec(
+            hidden_size=512,
+            moe_hidden_size=256,
+            moe_intermediate_size=128,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            num_local_experts=8,
+            num_experts_per_tok=2,
+            vocab_size=512,
+        )
+    ).text_config
+    with set_current_vllm_config(VllmConfig()):
+        real_attn = muse_model.MuseSparkAttention(
+            config=tiny_cfg,
+            max_position_embeddings=512,
+            prefix="model.layers.0.self_attn",
+        )
+    assert real_attn.cute_o_norm_gate is True
+    if batch_invariant:
+        assert real_attn._o_norm_gate_kwargs == {"backend": "cute"}
+        assert supports_calls[-1].get("backend") == "cute"
+    else:
+        assert real_attn._o_norm_gate_kwargs == {}
+        assert "backend" not in supports_calls[-1]
+
+
 # ---------------------------------------------------------------------------
 # GPU BI conformance tests (shared module-scoped engines)
 # ---------------------------------------------------------------------------
@@ -522,20 +872,8 @@ def test_tiny_checkpoint_weight_mapping_matches_omni_and_modelopt(tmp_path):
 @skip_unsupported
 def test_muse_spark_moe_backend_supports_batch_invariance(muse_engine, request):
     """Under VLLM_BATCH_INVARIANT=1 every MoE layer must select a BI experts
-    backend (catches Blackwell BF16 overwriting TritonExperts with TRT-LLM)."""
-    _, state, (precision, backend, fa_version, chunked) = muse_engine
-    if IS_BLACKWELL and precision == "bf16":
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceBackendError,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (C): MuseSparkUnquantizedFusedMoE on "
-                    "SM100/103 overwrites TritonExperts with non-BI "
-                    "TrtLlmBf16ExpertsMonolithic (muse_moe_runner.py:805-808)"
-                ),
-            )
-        )
+    backend (Blackwell & Hopper BF16 and online FP8 all run TritonExperts)."""
+    _, state, _ = muse_engine
     non_bi = [(i, m) for i, m in enumerate(state["moe_layers"]) if not m["supports_bi"]]
     if non_bi:
         raise BatchInvarianceBackendError(
@@ -552,15 +890,7 @@ def test_muse_spark_alone_vs_batched(muse_engine, batch_size: int, request):
     decoded token IDs, and decode logprobs when run alone (BS=1) vs mixed into
     batches of size 3, 8, and 64 (crossing 128/256/1024/2048/8192 prefill
     thresholds and the M=8->9 decode threshold)."""
-    llm, _, (precision, backend, fa_version, chunked) = muse_engine
-    if reason := _known_bitwise_xfail(
-        precision, backend, fa_version, chunked, f"bs{batch_size}"
-    ):
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch, strict=True, reason=reason
-            )
-        )
+    llm, _, _ = muse_engine
 
     rng = random.Random(f"{os.getenv('VLLM_TEST_SEED', '12345')}-bs{batch_size}")
     # Mix short (<128) and long (>sliding_window=256) target prompts; BS=64
@@ -666,15 +996,7 @@ def test_muse_spark_alone_vs_batched(muse_engine, batch_size: int, request):
 def test_muse_spark_prefix_cache_hit_matches_miss(muse_engine, case: str, request):
     """A prefix-cache hit on Muse Spark's hybrid SWA + full/NoPE layers must
     return bitwise-identical prompt logprobs and decode outputs as a cold miss."""
-    llm, _, (precision, backend, fa_version, chunked) = muse_engine
-    if reason := _known_bitwise_xfail(
-        precision, backend, fa_version, chunked, f"prefix_{case}"
-    ):
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch, strict=True, reason=reason
-            )
-        )
+    llm, _, _ = muse_engine
 
     block = llm.llm_engine.vllm_config.cache_config.block_size
     rng = random.Random(f"{os.getenv('VLLM_TEST_SEED', '12345')}-pc-{case}")
@@ -740,15 +1062,7 @@ def test_muse_spark_decode_matches_prefill(muse_engine, request):
     """Every decoded token and float32 logprob must match a cold prefill of
     `prompt + generated[:t]` bit-for-bit (tests M=1 decode vs M=L prefill across
     both SWA and full/NoPE layers)."""
-    llm, _, (precision, backend, fa_version, chunked) = muse_engine
-    if reason := _known_bitwise_xfail(
-        precision, backend, fa_version, chunked, "decode_vs_prefill"
-    ):
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch, strict=True, reason=reason
-            )
-        )
+    llm, _, _ = muse_engine
 
     rng = random.Random(f"{os.getenv('VLLM_TEST_SEED', '12345')}-dec-pref")
     prompts = [_rand_token_ids(rng, 48), _rand_token_ids(rng, 300)]
@@ -864,35 +1178,12 @@ def test_muse_spark_top_p_sampling_batch_invariance(
 
 @skip_unsupported
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("backend", MUSE_ATTN_BACKENDS)
+@pytest.mark.parametrize("backend", MUSE_ATTN_BACKENDS, ids=lambda b: b or "auto")
 def test_muse_spark_chunked_matches_whole_prefill(
-    tiny_bf16_dir, backend: str, request, monkeypatch: pytest.MonkeyPatch
+    tiny_bf16_dir, backend: str | None, monkeypatch: pytest.MonkeyPatch
 ):
     """Chunked prefill (max_num_batched_tokens=197) must produce bitwise-identical
     prompt logprobs and decode outputs as whole prefill on the same prompts."""
-    if IS_BLACKWELL:
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (C/E2/M1/M2/M4): SM100 BF16 runs non-BI "
-                    "TrtLlmBf16ExpertsMonolithic"
-                ),
-            )
-        )
-    elif IS_HOPPER and backend == "FLASH_ATTN":
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (D, #70717 / flash-attention#231): Hopper "
-                    "FA3 head_dim=64 chunked != whole prefill"
-                ),
-            )
-        )
-
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -961,12 +1252,11 @@ def test_muse_spark_chunked_matches_whole_prefill(
 
 @skip_unsupported
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("backend", MUSE_ATTN_BACKENDS)
+@pytest.mark.parametrize("backend", MUSE_ATTN_BACKENDS, ids=lambda b: b or "auto")
 def test_muse_spark_dspark_on_vs_off_and_batched(
     tiny_bf16_dir,
     tiny_dspark_dir,
-    backend: str,
-    request,
+    backend: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Fixed-K DSpark (`enable_adaptive_verification=False`) under BI:
@@ -975,31 +1265,6 @@ def test_muse_spark_dspark_on_vs_off_and_batched(
     2. DSpark ON alone (BS=1) must match DSpark ON batched at BS=3 and BS=8
        (both greedy and seeded probabilistic), verifying speculative drafts
        actually ran via `vllm:spec_decode_num_drafts`."""
-    if IS_BLACKWELL:
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (C/E2/M1/M2): SM100 BF16 target runs non-BI "
-                    "TrtLlmBf16ExpertsMonolithic and FlashInfer auto dual-norm "
-                    "/ o_norm_sigmoid_gate across M=1 vs M=k+1 verify batches"
-                ),
-            )
-        )
-    elif IS_HOPPER and backend == "FLASH_ATTN":
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (D/M3, #70717): Hopper FA3 head_dim=64 "
-                    "switches tile/causal kernels between M=1 decode and "
-                    "M=k+1 DSpark verify, plus aux fused_rmsnorm_fwd T>=128"
-                ),
-            )
-        )
-
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1053,15 +1318,16 @@ def test_muse_spark_dspark_on_vs_off_and_batched(
 
     # DSpark ON (fixed k=7, adaptive verification off, log stats on to assert
     # non-zero speculative drafts).
-    spec_cfg = {
+    spec_cfg: dict[str, Any] = {
         "method": "dspark",
         "model": str(tiny_dspark_dir),
         "num_speculative_tokens": 7,
         "draft_sample_method": "probabilistic",
         "rejection_sample_method": "block",
         "enable_adaptive_verification": False,
-        "attention_backend": backend,
     }
+    if backend is not None:
+        spec_cfg["attention_backend"] = backend
     llm_on = _build_llm(
         tiny_bf16_dir,
         backend=backend,
@@ -1154,27 +1420,14 @@ def test_muse_spark_dspark_on_vs_off_and_batched(
 def test_muse_spark_dspark_adaptive_verification_batch_invariance(
     tiny_bf16_dir,
     tiny_dspark_dir,
-    request,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Recipe-default DSpark (`enable_adaptive_verification=True`) under BI.
 
-    `AdaptiveVerificationManager` dynamically trims per-request draft lengths
-    from batch size, other requests' confidences, and startup GPU timing,
-    violating batch invariance even when target kernels are BI-clean (M6).
+    Under `VLLM_BATCH_INVARIANT=1`, `SpeculativeConfig` disables adaptive
+    verification so fixed-length verification runs instead, preserving bitwise
+    batch invariance across BS=1 vs BS=16 (M6).
     """
-    if IS_BLACKWELL:
-        request.applymarker(
-            pytest.mark.xfail(
-                raises=BatchInvarianceMismatch,
-                strict=True,
-                reason=(
-                    "Muse Spark BI (M6): AdaptiveVerificationManager dynamically "
-                    "trims per-request draft budgets from batch size and startup "
-                    "timing (adaptive_verification.py:59-160,407-478)"
-                ),
-            )
-        )
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1209,6 +1462,9 @@ def test_muse_spark_dspark_adaptive_verification_batch_invariance(
             fa_version=None,
             precision="bf16",
             expect_dspark=True,
+        )
+        assert state["adaptive_verification_active"] is False, (
+            "AdaptiveVerificationManager must be disabled under VLLM_BATCH_INVARIANT=1"
         )
         rng = random.Random(f"{os.getenv('VLLM_TEST_SEED', '12345')}-dspark-adapt")
         targets = [_rand_token_ids(rng, 48), _rand_token_ids(rng, 300)]
@@ -1251,40 +1507,23 @@ def test_muse_spark_dspark_adaptive_verification_batch_invariance(
     not SUPPORTS_NVFP4,
     reason="Muse Spark NVFP4 MoE requires Hopper (SM90) or Blackwell",
 )
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(180)
 def test_muse_spark_nvfp4_auto_batch_invariance(
-    tiny_nvfp4_dir, request, monkeypatch: pytest.MonkeyPatch, capfd
+    tiny_nvfp4_dir, monkeypatch: pytest.MonkeyPatch, capfd
 ):
-    """Muse Spark ModelOpt NVFP4 with `--moe-backend auto` under BI.
-
-    On SM100, `oracle/nvfp4.py` rejects `FLASHINFER_TRTLLM` under BI and picks
-    `VLLM_CUTLASS` (`CutlassExpertsFp4._supports_batch_invariance() -> True`),
-    which `MuseSparkModelOptNvFp4FusedMoE.__init__` (`muse_moe_runner.py:628`)
-    rejects with `NotImplementedError`. On SM90, `MARLIN` fails BI and crashes
-    at startup as well.
-    """
-    request.applymarker(
-        pytest.mark.xfail(
-            raises=(NVFP4BIStartupFailure, BatchInvarianceMismatch),
-            strict=True,
-            reason=(
-                "Muse Spark BI (A): NVFP4 --moe-backend auto crashes at "
-                "startup under VLLM_BATCH_INVARIANT=1 (muse_moe_runner.py:628 "
-                "requires FLASHINFER_TRTLLM or Marlin, neither BI-enabled)"
-            ),
-        )
-    )
+    """Muse Spark ModelOpt NVFP4 with `--moe-backend auto` under BI must fail
+    closed with an actionable error naming supported BI configs (BF16 / online
+    `fp8_per_channel`) instead of crashing inside the NVFP4 oracle (A)."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
 
-    backend = "TRITON_ATTN"
     capfd.readouterr()
-    try:
+    with pytest.raises(Exception) as exc_info:
         llm = _build_llm(
             tiny_nvfp4_dir,
-            backend=backend,
+            backend="TRITON_ATTN",
             fa_version=None,
             chunked=False,
             max_num_seqs=16,
@@ -1292,186 +1531,75 @@ def test_muse_spark_nvfp4_auto_batch_invariance(
             moe_backend="auto",
             enable_prefix_caching=False,
         )
-    except Exception as exc:
-        captured = capfd.readouterr()
-        combined = f"{type(exc).__name__}: {exc}\n{captured.out}\n{captured.err}"
-        if any(
-            needle in combined
-            for needle in (
-                "NotImplementedError",
-                "No NvFp4 MoE backend",
-                "requires FLASHINFER_TRTLLM or Marlin",
-            )
-        ):
-            raise NVFP4BIStartupFailure(
-                f"[muse-bi-nvfp4-auto] {type(exc).__name__}: {exc}"
-            ) from exc
-        if captured.err:
-            print(captured.err)
-        raise
-
-    try:
-        state = llm.collective_rpc(engine_bi_state)[0]
-        assert_engine_bi_state(
-            state,
-            expect_bi=True,
-            backend=backend,
-            fa_version=None,
-            precision="nvfp4",
-        )
-        rng = random.Random(12345)
-        targets = [_rand_token_ids(rng, 48), _rand_token_ids(rng, 300)]
-        fillers = [_rand_token_ids(rng, rng.randint(48, 220)) for _ in range(6)]
-        sp = SamplingParams(
-            temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=0
-        )
-        alone = [
-            _trace(
-                llm.generate([TokensPrompt(prompt_token_ids=p)], [sp], use_tqdm=False)[
-                    0
-                ]
-            )
-            for p in targets
-        ]
-        batch = [TokensPrompt(prompt_token_ids=p) for p in [*targets, *fillers]]
-        outs = llm.generate(batch, [sp] * len(batch), use_tqdm=False)
-        failures = []
-        for i, ref in enumerate(alone):
-            equal, line = _compare_traces(f"nvfp4-auto-bs8-t{i}", ref, _trace(outs[i]))
-            print(line)
-            if not equal:
-                failures.append(line)
-        if failures:
-            raise BatchInvarianceMismatch("\n".join(failures))
-    finally:
-        with contextlib.suppress(Exception):
-            llm.llm_engine.engine_core.shutdown()
+        llm.llm_engine.engine_core.shutdown()
+    captured = capfd.readouterr()
+    combined = (
+        f"{type(exc_info.value).__name__}: {exc_info.value}\n"
+        f"{captured.out}\n{captured.err}"
+    )
+    assert "VLLM_BATCH_INVARIANT=1" in combined and "fp8_per_channel" in combined, (
+        f"Expected actionable NVFP4 BI fail-closed error, got:\n{combined}"
+    )
 
 
 @pytest.mark.skipif(
     not IS_BLACKWELL, reason="Muse Spark MegaMoE requires Blackwell (SM100+)"
 )
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(180)
 def test_muse_spark_nvfp4_megamoe_batch_invariance(
-    tiny_nvfp4_dir, request, monkeypatch: pytest.MonkeyPatch
+    tiny_nvfp4_dir, monkeypatch: pytest.MonkeyPatch, capfd
 ):
-    """Muse Spark ModelOpt NVFP4 with `--moe-backend deep_gemm_mega_moe` under BI.
-
-    `MuseSparkMegaMoEExperts` (`mega_moe.py:90`) and `MuseSparkHybridMoEExperts`
-    (`hybrid_moe.py:33`) inherit `nn.Module` directly, bypassing
-    `FusedMoEFactory` and `modular_kernel.py:729`, so they silently start
-    without BI and violate batch invariance.
-    """
-    pytest.importorskip("deep_gemm")
-    request.applymarker(
-        pytest.mark.xfail(
-            raises=(BatchInvarianceBackendError, BatchInvarianceMismatch),
-            strict=True,
-            reason=(
-                "Muse Spark BI (B/E4): MuseSparkMegaMoEExperts bypasses "
-                "FusedMoEFactory BI check (mega_moe.py:90) and silently runs "
-                "non-BI experts"
-            ),
-        )
-    )
+    """Muse Spark ModelOpt NVFP4 with `--moe-backend deep_gemm_mega_moe` under
+    BI must fail closed at startup with an actionable error naming supported BI
+    configs instead of silently launching non-BI MegaMoE/HybridMoE (B/E4)."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
-
-    backend = "TRITON_ATTN"
-    llm = _build_llm(
-        tiny_nvfp4_dir,
-        backend=backend,
-        fa_version=None,
-        chunked=False,
-        max_num_seqs=16,
-        precision="nvfp4",
-        moe_backend="deep_gemm_mega_moe",
-        enable_expert_parallel=True,
-        enable_prefix_caching=False,
-    )
-    try:
-        state = llm.collective_rpc(engine_bi_state)[0]
-        assert_engine_bi_state(
-            state,
-            expect_bi=True,
-            backend=backend,
-            fa_version=None,
-            precision="nvfp4",
-            check_moe_bi=False,
-        )
-        non_bi = [
-            (i, m) for i, m in enumerate(state["moe_layers"]) if not m["supports_bi"]
-        ]
-        if non_bi:
-            raise BatchInvarianceBackendError(
-                f"[muse-bi-megamoe] non-BI MegaMoE started silently under BI: {non_bi}"
-            )
-        rng = random.Random(12345)
-        targets = [_rand_token_ids(rng, 48), _rand_token_ids(rng, 300)]
-        fillers = [_rand_token_ids(rng, rng.randint(48, 220)) for _ in range(6)]
-        sp = SamplingParams(
-            temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=0
-        )
-        alone = [
-            _trace(
-                llm.generate([TokensPrompt(prompt_token_ids=p)], [sp], use_tqdm=False)[
-                    0
-                ]
-            )
-            for p in targets
-        ]
-        batch = [TokensPrompt(prompt_token_ids=p) for p in [*targets, *fillers]]
-        outs = llm.generate(batch, [sp] * len(batch), use_tqdm=False)
-        failures = []
-        for i, ref in enumerate(alone):
-            equal, line = _compare_traces(
-                f"nvfp4-megamoe-bs8-t{i}", ref, _trace(outs[i])
-            )
-            print(line)
-            if not equal:
-                failures.append(line)
-        if failures:
-            raise BatchInvarianceMismatch("\n".join(failures))
-    finally:
-        with contextlib.suppress(Exception):
-            llm.llm_engine.engine_core.shutdown()
-
-
-@skip_unsupported
-@pytest.mark.timeout(600)
-def test_muse_spark_float32_matmul_precision_high_with_bi(
-    tiny_bf16_dir, request, monkeypatch: pytest.MonkeyPatch, capfd
-):
-    """Fail-closed startup check for `VLLM_FLOAT32_MATMUL_PRECISION=high` +
-    `VLLM_BATCH_INVARIANT=1` (M8).
-
-    `gpu_worker.py:226` calls legacy `torch.set_float32_matmul_precision("high")`,
-    then `batch_invariant.py:1529` sets new `fp32_precision="ieee"` without
-    updating legacy state; `nvidia/model.py:462` reading `allow_tf32` triggers
-    PyTorch's `TORCH_CHECK(legacy_allow_tf32 == allow_tf32_new)` crash.
-    """
-    request.applymarker(
-        pytest.mark.xfail(
-            raises=Float32PrecisionStartupFailure,
-            strict=True,
-            reason=(
-                "Muse Spark BI (M8): VLLM_FLOAT32_MATMUL_PRECISION=high + "
-                "VLLM_BATCH_INVARIANT=1 crashes at nvidia/model.py:462 when "
-                "reading torch.backends.cuda.matmul.allow_tf32"
-            ),
-        )
-    )
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-    monkeypatch.setenv("VLLM_FLOAT32_MATMUL_PRECISION", "high")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
 
     capfd.readouterr()
-    try:
+    with pytest.raises(Exception) as exc_info:
         llm = _build_llm(
+            tiny_nvfp4_dir,
+            backend="TRITON_ATTN",
+            fa_version=None,
+            chunked=False,
+            max_num_seqs=16,
+            precision="nvfp4",
+            moe_backend="deep_gemm_mega_moe",
+            enable_expert_parallel=True,
+            enable_prefix_caching=False,
+        )
+        llm.llm_engine.engine_core.shutdown()
+    captured = capfd.readouterr()
+    combined = (
+        f"{type(exc_info.value).__name__}: {exc_info.value}\n"
+        f"{captured.out}\n{captured.err}"
+    )
+    assert (
+        "MegaMoE" in combined
+        and "VLLM_BATCH_INVARIANT=1" in combined
+        and "fp8_per_channel" in combined
+    ), f"Expected actionable MegaMoE BI fail-closed error, got:\n{combined}"
+
+
+@skip_unsupported
+@pytest.mark.timeout(120)
+def test_muse_spark_float32_matmul_precision_high_with_bi(
+    tiny_bf16_dir, monkeypatch: pytest.MonkeyPatch
+):
+    """Fail-closed config check for `VLLM_FLOAT32_MATMUL_PRECISION=high` +
+    `VLLM_BATCH_INVARIANT=1` (M8): raises ValueError at VllmConfig time before
+    spawning workers instead of crashing in PyTorch Context.cpp."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setenv("VLLM_FLOAT32_MATMUL_PRECISION", "high")
+    monkeypatch.setattr(envs, "VLLM_FLOAT32_MATMUL_PRECISION", "high")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
+
+    with pytest.raises(ValueError, match="VLLM_FLOAT32_MATMUL_PRECISION"):
+        _build_llm(
             tiny_bf16_dir,
             backend="TRITON_ATTN",
             fa_version=None,
@@ -1480,47 +1608,57 @@ def test_muse_spark_float32_matmul_precision_high_with_bi(
             precision="bf16",
             enable_prefix_caching=False,
         )
-    except Exception as exc:
-        captured = capfd.readouterr()
-        combined = f"{type(exc).__name__}: {exc}\n{captured.out}\n{captured.err}"
-        if any(
-            needle in combined
-            for needle in (
-                "allow_tf32",
-                "fp32_precision",
-                "legacy_allow_tf32",
-                "set_float32_matmul_precision",
-            )
-        ):
-            raise Float32PrecisionStartupFailure(
-                f"[muse-bi-m8] {type(exc).__name__}: {exc}"
-            ) from exc
-        if captured.err:
-            print(captured.err)
-        raise
 
-    try:
-        state = llm.collective_rpc(engine_bi_state)[0]
-        assert_engine_bi_state(
-            state,
-            expect_bi=True,
-            backend="TRITON_ATTN",
+
+@pytest.mark.skipif(
+    not IS_HOPPER, reason="Hopper FA3 explicit rejection test requires SM90"
+)
+@pytest.mark.timeout(180)
+def test_muse_spark_hopper_explicit_fa3_rejected_under_bi(
+    tiny_bf16_dir, monkeypatch: pytest.MonkeyPatch, capfd
+):
+    """On Hopper under BI, explicit FLASH_ATTN without flash_attn_version=2
+    must fail closed at startup for Muse Spark's sliding-window layers (#70717)."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
+
+    capfd.readouterr()
+    with pytest.raises(Exception) as exc_info:
+        llm = _build_llm(
+            tiny_bf16_dir,
+            backend="FLASH_ATTN",
             fa_version=None,
+            chunked=False,
+            max_num_seqs=8,
             precision="bf16",
+            enable_prefix_caching=False,
         )
-    finally:
-        with contextlib.suppress(Exception):
-            llm.llm_engine.engine_core.shutdown()
+        llm.llm_engine.engine_core.shutdown()
+    captured = capfd.readouterr()
+    combined = (
+        f"{type(exc_info.value).__name__}: {exc_info.value}\n"
+        f"{captured.out}\n{captured.err}"
+    )
+    assert "TRITON_ATTN" in combined and "#70717" in combined, (
+        f"Expected actionable Hopper FA3 BI error, got:\n{combined}"
+    )
 
 
 @skip_unsupported
 @pytest.mark.timeout(120)
 def test_muse_spark_fp32_logits_head_batch_invariance(monkeypatch: pytest.MonkeyPatch):
     """Direct GPU probe for `LogitsProcessor._apply_head` with
-    `head_dtype=torch.float32` (M7): `torch.mm(..., out_dtype=torch.float32)`
-    is not overridden by `enable_batch_invariant_mode` on SM90/SM100."""
+    `head_dtype=torch.float32` (M7): empirically 0/8192 on B200 with cuBLASLt
+    workspace pins; checks M=1 vs M=64 and M=1024 so any drift surfaces loudly."""
     import vllm.model_executor.determinism.batch_invariant as bi_mod
     from vllm import _custom_ops as ops
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
@@ -1528,29 +1666,45 @@ def test_muse_spark_fp32_logits_head_batch_invariance(monkeypatch: pytest.Monkey
     assert bi_mod._batch_invariant_MODE
 
     gen = torch.Generator(device="cuda").manual_seed(20261207)
-    hidden = torch.randn((64, 8192), dtype=torch.bfloat16, device="cuda", generator=gen)
+    hidden = torch.randn(
+        (1024, 8192), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
     weight = torch.randn(
         (TINY_VOCAB_SIZE, 8192), dtype=torch.bfloat16, device="cuda", generator=gen
     ) * (20.0 * (8192**-0.5))
 
+    class _LmHead:
+        def __init__(self, w: torch.Tensor):
+            self.weight = w
+            self.quant_method = UnquantizedEmbeddingMethod()
+            self.tp_size = 1
+
+    with set_current_vllm_config(VllmConfig()):
+        lp = LogitsProcessor(TINY_VOCAB_SIZE)
+    lp.head_dtype = torch.float32
+    lm_head = _LmHead(weight)
+
     def head_fp32(x: torch.Tensor) -> torch.Tensor:
-        logits = torch.mm(x, weight.t(), out_dtype=torch.float32)
+        logits = lp._apply_head(lm_head, x, None)  # type: ignore[arg-type]
+        assert logits.dtype == torch.float32
         return ops.muse_spark_mul_tanh_soft_cap(logits, 0.17677669529663687, 20.0)
 
     ref = head_fp32(hidden[:1])
-    batched = head_fp32(hidden)[:1]
-    diff = (ref.view(torch.int32) != batched.view(torch.int32)).sum().item()
-    max_d = (ref - batched).abs().max().item()
-    res = "equal" if diff == 0 else "differs"
-    print(
-        f"[muse-bi] fp32_logits_head_m1_vs_m64 result={res} "
-        f"logprobs_differ={diff}/{TINY_VOCAB_SIZE} max_abs_dlogprob={max_d:.3e}"
-    )
-    if diff:
-        raise BatchInvarianceMismatch(
-            f"LogitsProcessor head_dtype=float32 drifted between M=1 and M=64 "
-            f"({diff}/{TINY_VOCAB_SIZE} elements, max_abs={max_d:.3e})"
+    for batch_m in (64, 1024):
+        batched = head_fp32(hidden[:batch_m])[:1]
+        diff = (ref.view(torch.int32) != batched.view(torch.int32)).sum().item()
+        max_d = (ref - batched).abs().max().item()
+        res = "equal" if diff == 0 else "differs"
+        print(
+            f"[muse-bi] fp32_logits_head_m1_vs_m{batch_m} result={res} "
+            f"logprobs_differ={diff}/{TINY_VOCAB_SIZE} max_abs_dlogprob={max_d:.3e}"
         )
+        if diff:
+            raise BatchInvarianceMismatch(
+                f"LogitsProcessor head_dtype=float32 drifted between M=1 and "
+                f"M={batch_m} ({diff}/{TINY_VOCAB_SIZE} elements, "
+                f"max_abs={max_d:.3e})"
+            )
 
 
 @skip_unsupported
@@ -1566,7 +1720,7 @@ def test_muse_spark_bi_off_negative_control(
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
 
-    backend = "FLASH_ATTN" if "FLASH_ATTN" in MUSE_ATTN_BACKENDS else "TRITON_ATTN"
+    backend = "FLASH_ATTN" if IS_CUDA else "TRITON_ATTN"
     llm = _build_llm(
         tiny_bf16_dir,
         backend=backend,

@@ -126,3 +126,149 @@ def test_hopper_route_major_deployments(kwargs, match):
         return
     with pytest.raises(NotImplementedError, match=match):
         _validate_route_major_deployment(_moe_config(**kwargs))
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_muse_spark_unquantized_moe_bi_and_default_backend(
+    default_vllm_config, batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """On Blackwell (SM100), MuseSparkUnquantizedFusedMoE routes to BI
+    TritonExperts under VLLM_BATCH_INVARIANT=1, rejects explicit non-BI
+    backends under BI, and keeps TrtLlmBf16ExpertsMonolithic in default mode."""
+    import vllm.envs as envs
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
+        TrtLlmBf16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.models.muse_spark.nvidia.muse_moe_runner import (
+        MuseSparkUnquantizedFusedMoE,
+    )
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr(
+        type(current_platform),
+        "is_device_capability_family",
+        lambda _self, cap: cap == 100,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method."
+        "select_unquantized_moe_backend",
+        lambda moe_config: (UnquantizedMoeBackend.TRITON, TritonExperts),
+    )
+
+    method = MuseSparkUnquantizedFusedMoE(_moe_config())
+    if batch_invariant:
+        assert method.unquantized_backend == UnquantizedMoeBackend.TRITON
+        assert method.experts_cls is TritonExperts
+        assert method.use_route_major is True
+
+        explicit_trtllm = _moe_config()
+        explicit_trtllm.moe_backend = "flashinfer_trtllm"
+        with pytest.raises(NotImplementedError, match="TritonExperts"):
+            MuseSparkUnquantizedFusedMoE(explicit_trtllm)
+    else:
+        assert method.unquantized_backend == UnquantizedMoeBackend.FLASHINFER_TRTLLM
+        assert method.experts_cls is TrtLlmBf16ExpertsMonolithic
+        assert method.use_route_major is False
+
+
+def test_muse_spark_nvfp4_moe_fails_closed_under_bi(monkeypatch: pytest.MonkeyPatch):
+    """ModelOpt NVFP4 and online nvfp4_per_token fail closed with actionable
+    messages under VLLM_BATCH_INVARIANT=1."""
+    from types import SimpleNamespace
+
+    import vllm.envs as envs
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4OnlineMoEMethod,
+    )
+    from vllm.models.muse_spark.nvidia.muse_moe_runner import (
+        MuseSparkModelOptNvFp4FusedMoE,
+        MuseSparkRoutedExperts,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    quant_cfg = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True, exclude_modules=[]
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"VLLM_BATCH_INVARIANT=1.*fp8_per_channel",
+    ):
+        MuseSparkModelOptNvFp4FusedMoE(quant_cfg, _moe_config())
+
+    # Online nvfp4_per_token on excluded BF16 layers (0 & 61) also fails closed.
+    fake_online = SimpleNamespace(
+        resolve_quant_method_cls=lambda _cls, _prefix: (
+            None,
+            "nvfp4_per_token",
+            None,
+            None,
+            Nvfp4OnlineMoEMethod,
+        )
+    )
+    fake_quant = SimpleNamespace(online_quantization_config=fake_online)
+    routed = object.__new__(MuseSparkRoutedExperts)
+    with pytest.raises(
+        NotImplementedError,
+        match=r"nvfp4_per_token.*VLLM_BATCH_INVARIANT=1",
+    ):
+        routed._get_quant_method(
+            "model.layers.0.feed_forward.experts",
+            fake_quant,  # type: ignore[arg-type]
+            _moe_config(),
+        )
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_post_expert_finalize_tp_threshold_bi_vs_default(
+    batch_invariant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """Under BI, MusePostExpertFinalize.__init__ disables TP finalize across
+    all token counts (eliminating the 8192 switch); default mode is unchanged."""
+    import sys
+    import types
+
+    import vllm.envs as envs
+    import vllm.models.muse_spark.nvidia.muse_moe_runner as runner_mod
+    from vllm.models.muse_spark.common.layers import MuseSparkRMSNormWithInputScale
+    from vllm.models.muse_spark.nvidia.muse_moe_runner import MusePostExpertFinalize
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        runner_mod,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(device_group=object()),
+    )
+    fake_tp_mod = types.ModuleType("flashinfer.comm.tp_moe_finalize_rmsnorm")
+    monkeypatch.setattr(
+        fake_tp_mod,
+        "init_tp_moe_finalize_rmsnorm",
+        lambda _group: True,
+        raising=False,
+    )
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.comm.tp_moe_finalize_rmsnorm", fake_tp_mod
+    )
+
+    norm = MuseSparkRMSNormWithInputScale(hidden_size=4096, eps=1e-8)
+    norm.weight.data = norm.weight.data.to(torch.bfloat16)
+    finalize = MusePostExpertFinalize(norm, _moe_config(tp_size=4))
+    rows = torch.empty((1, 4096), dtype=torch.bfloat16)
+    weights = torch.empty((1, 8), dtype=torch.float32)
+
+    if batch_invariant:
+        assert finalize._tp_finalize_enabled is False
+        assert finalize._create_all_reduce(_moe_config(ep_size=4)) is None
+        for num_tokens in (1, 16, 256, 8192, 8193, 16384):
+            assert finalize._can_fuse_tp(rows, weights, num_tokens, 8) is False
+    else:
+        assert finalize._tp_finalize_enabled is True
+        assert finalize._can_fuse_tp(rows, weights, 1, 8) is True
+        assert finalize._can_fuse_tp(rows, weights, 8192, 8) is True
+        assert finalize._can_fuse_tp(rows, weights, 8193, 8) is False
