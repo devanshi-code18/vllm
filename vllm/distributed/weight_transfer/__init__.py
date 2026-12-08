@@ -23,6 +23,15 @@ from vllm.distributed.weight_transfer.factory import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
 )
+from vllm.distributed.weight_transfer.verification import (
+    VerifiedWeightSyncCoordinator,
+    WeightFingerprintMismatchError,
+    WeightSyncVerifier,
+    WeightSyncVerifySession,
+    broadcast_shard_plans,
+    gather_and_merge_partials,
+    serialize_param_metadata,
+)
 
 __all__ = [
     "WeightTransferEngine",
@@ -38,4 +47,11 @@ __all__ = [
     "Shard",
     "WeightSource",
     "ModuleSource",
+    "VerifiedWeightSyncCoordinator",
+    "WeightFingerprintMismatchError",
+    "WeightSyncVerifier",
+    "WeightSyncVerifySession",
+    "broadcast_shard_plans",
+    "gather_and_merge_partials",
+    "serialize_param_metadata",
 ]

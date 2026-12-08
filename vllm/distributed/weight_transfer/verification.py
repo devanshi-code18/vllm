@@ -15,15 +15,18 @@ weight-update lifecycle (`start_weight_update` -> `update_weights` ->
 """
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from functools import cached_property
 from typing import Any, Literal, cast
 
 import torch
+import torch.distributed as dist
 
 from vllm.distributed.weight_transfer.base import (
     ParamMeta,
     Replicate,
     Shard,
     WeightSource,
+    WeightTransferUpdatePayload,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload.geometry import Box
@@ -40,11 +43,14 @@ from vllm.model_executor.model_loader.weight_fingerprint import (
 logger = init_logger(__name__)
 
 __all__ = [
+    "VerifiedWeightSyncCoordinator",
     "WeightFingerprintMismatchError",
     "WeightSyncVerifier",
     "WeightSyncVerifySession",
+    "broadcast_shard_plans",
     "compact_fingerprint_dict",
     "deserialize_param_metadata",
+    "gather_and_merge_partials",
     "local_box_for_param_meta",
     "param_metadata_manifest",
     "plan_matches_manifest",
@@ -54,6 +60,7 @@ __all__ = [
 
 MismatchPolicy = Literal["raise", "log", "return"]
 _DEFAULT_VERIFIER_BATCH_BYTES = 1 << 30  # 1 GiB unique parent storages
+_MISMATCH_ERROR_PREFIX = "Weight sync verification failed"
 
 
 class WeightFingerprintMismatchError(RuntimeError):
@@ -343,7 +350,7 @@ def verify_worker_fingerprint(
     }
     if not diff.match:
         msg = (
-            f"Weight sync verification failed on {rank_id}: {diff.summary()} "
+            f"{_MISMATCH_ERROR_PREFIX} on {rank_id}: {diff.summary()} "
             f"(expected={str(exp_digest)[:16]}, actual={actual_fp.digest[:16]})"
         )
         if on_mismatch == "raise":
@@ -622,3 +629,363 @@ class WeightSyncVerifier:
             else:
                 diffs[actual_fp.rank_id] = compare_fingerprints(expected_fp, actual_fp)
         return diffs
+
+
+def broadcast_shard_plans(
+    plan_dicts: list[dict[str, Any]] | None,
+    *,
+    src: int = 0,
+    group: dist.ProcessGroup | None = None,
+) -> list[dict[str, Any]]:
+    """Broadcast `RankShardPlan` dicts from group-local rank `src` to all ranks.
+
+    When `group` is provided, `src` is interpreted as the rank inside `group`
+    (`group_src`) so subgroups that do not contain global rank 0 work cleanly.
+    When distributed is uninitialized or has world size 1, returns `plan_dicts`
+    directly (validating it is not `None`).
+    """
+    if not dist.is_initialized() or dist.get_world_size(group) == 1:
+        if plan_dicts is None:
+            raise ValueError(
+                "plan_dicts cannot be None when distributed world size is 1"
+            )
+        return plan_dicts
+    payload: list[list[dict[str, Any]] | None] = [plan_dicts]
+    if group is not None:
+        dist.broadcast_object_list(payload, group_src=src, group=group)
+    else:
+        dist.broadcast_object_list(payload, src=src)
+    received = payload[0]
+    if received is None:
+        raise RuntimeError(f"broadcast_shard_plans received None from src={src}")
+    return received
+
+
+def gather_and_merge_partials(
+    local_partials: Mapping[str, Mapping[str, str]],
+    verifier: WeightSyncVerifier,
+    *,
+    group: dist.ProcessGroup | None = None,
+    compact: bool = True,
+    allow_partial: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Gather per-rank partial shard digests across trainer ranks and merge.
+
+    Uses `torch.distributed.all_gather_object` on tiny JSON digest maps (zero
+    tensor all-gather) when a multi-rank process group is active, or merges
+    `[local_partials]` directly on a single rank.
+    """
+    if dist.is_initialized() and dist.get_world_size(group) > 1:
+        world_size = dist.get_world_size(group)
+        gathered: list[Mapping[str, Mapping[str, str]] | None] = [None] * world_size
+        dist.all_gather_object(gathered, dict(local_partials), group=group)
+        partials_list = [p for p in gathered if p is not None]
+    else:
+        partials_list = [local_partials]
+    return verifier.merge_partials(
+        partials_list, compact=compact, allow_partial=allow_partial
+    )
+
+
+class _VerifiedWeightSourceBase(WeightSource):
+    """Wraps a `WeightSource` so streaming iteration feeds the active session."""
+
+    def __init__(
+        self,
+        inner: WeightSource,
+        coordinator: "VerifiedWeightSyncCoordinator",
+    ) -> None:
+        self._inner = inner
+        self._coordinator = coordinator
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        return self._inner.metadata
+
+    def _wrap_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        session = self._coordinator._active_session
+        if session is None:
+            yield from self._inner.iter_full()
+            return
+        try:
+            yield from session.wrap_weights(
+                self._inner.iter_full(),
+                eager_flush=self._coordinator._eager_flush,
+            )
+        except BaseException:
+            self._coordinator._close_session()
+            raise
+
+    def _wrap_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        session = self._coordinator._active_session
+        if session is None:
+            yield from self._inner.iter_local()
+            return
+        local_boxes, declared = self._coordinator._get_local_boxes()
+        eager_flush = self._coordinator._eager_flush
+        try:
+            for name, tensor in self._inner.iter_local():
+                if name not in declared:
+                    raise ValueError(
+                        f"WeightSource.iter_local() yielded undeclared param {name!r}"
+                    )
+                box = local_boxes.get(name)
+                if box is not None:
+                    session.update(name, tensor, local_box=box)
+                    if eager_flush:
+                        session._acc.flush()
+                yield name, tensor
+        except BaseException:
+            self._coordinator._close_session()
+            raise
+
+
+class _FullVerifiedWeightSource(_VerifiedWeightSourceBase):
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self._wrap_full()
+
+
+class _LocalVerifiedWeightSource(_VerifiedWeightSourceBase):
+    def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self._wrap_local()
+
+
+class _DualVerifiedWeightSource(_VerifiedWeightSourceBase):
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self._wrap_full()
+
+    def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self._wrap_local()
+
+
+class _VerifiedWeightSyncClient:
+    """`VLLMWeightSyncClient` adapter driven by `VerifiedWeightSyncCoordinator`."""
+
+    def __init__(
+        self,
+        inner: Any,
+        coordinator: "VerifiedWeightSyncCoordinator",
+    ) -> None:
+        self._inner = inner
+        self._coordinator = coordinator
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        self._inner.init_weight_transfer_engine(init_info)
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        self._coordinator._close_session()
+        self._inner.shutdown_weight_transfer_engine()
+
+    def start_weight_update(self) -> None:
+        self._inner.start_weight_update()
+        self._coordinator._on_start_weight_update()
+
+    def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
+        try:
+            self._inner.update_weights(update_info)
+        except BaseException:
+            self._coordinator._close_session()
+            raise
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self._coordinator._on_finish_weight_update(weight_version)
+
+
+class VerifiedWeightSyncCoordinator:
+    """Per-step verification wrapper for full-model sender trainer engines.
+
+    Requires a verification-capable client exposing `get_weight_shard_plans`
+    and `finish_weight_update(..., expected_fingerprints=...)` — such as
+    `LLMWeightSyncClient` or `RayVLLMWeightSyncClient` (not
+    `HTTPVLLMWeightSyncClient`) — and a sender rank whose stream covers every
+    model parameter (single-rank trainers or FSDP `iter_full()` on rank 0).
+    For multi-rank trainers with split ownership (`sharded_rdt`, PP/EP,
+    `nccl_m2n`), use `broadcast_shard_plans()` + `gather_and_merge_partials()`.
+
+    Wrap an existing `(source, client)` pair once and pass
+    `coordinator.source` and `coordinator.client` to
+    `WeightTransferTrainerFactory.trainer_init(...)`. Every Nth `send_weights()`
+    step automatically:
+
+    1. Exports and caches per-worker `RankShardPlan`s on the first verified
+       step via `client.get_weight_shard_plans(...)`.
+    2. Hashes outgoing tensors in-flight as the transport streams them.
+    3. Passes compact (~150 B/rank) expected digests into
+       `client.finish_weight_update(..., expected_fingerprints=...)`.
+    4. On mismatch with `diagnose_on_mismatch=True` (including stringified
+       `MultiprocExecutor` / `MPClient` RPC errors), fetches full worker shards
+       and raises a `WeightFingerprintMismatchError` pinpointing the exact
+       corrupted HF `(name, box)` shard(s).
+    """
+
+    def __init__(
+        self,
+        *,
+        source: WeightSource,
+        client: Any,
+        verify_every_n_steps: int = 1,
+        on_mismatch: Literal["raise", "log"] = "raise",
+        compact: bool = True,
+        diagnose_on_mismatch: bool = True,
+        max_batch_bytes: int | None = _DEFAULT_VERIFIER_BATCH_BYTES,
+        eager_flush: bool = False,
+        trainer_rank: int = 0,
+    ) -> None:
+        if verify_every_n_steps < 1:
+            raise ValueError(
+                f"verify_every_n_steps must be >= 1, got {verify_every_n_steps}"
+            )
+        if on_mismatch not in ("raise", "log"):
+            raise ValueError(
+                f"on_mismatch must be 'raise' or 'log', got {on_mismatch!r}"
+            )
+        if not hasattr(client, "get_weight_shard_plans"):
+            raise TypeError(
+                f"{type(client).__name__} does not support layout-aware weight "
+                "verification (missing get_weight_shard_plans); use "
+                "LLMWeightSyncClient or RayVLLMWeightSyncClient."
+            )
+        self._inner_source = source
+        self._inner_client = client
+        self.verify_every_n_steps = verify_every_n_steps
+        self.on_mismatch: Literal["raise", "log"] = on_mismatch
+        self.compact = compact
+        self.diagnose_on_mismatch = diagnose_on_mismatch
+        self._max_batch_bytes = max_batch_bytes
+        self._eager_flush = eager_flush
+        self._trainer_rank = trainer_rank
+
+        self._verifier: WeightSyncVerifier | None = None
+        self._active_session: WeightSyncVerifySession | None = None
+        self._step_count = 0
+        self._verified_steps = 0
+        self._local_boxes_cache: tuple[dict[str, Box], frozenset[str]] | None = None
+
+        has_full = source.implements_iter_full()
+        has_local = source.implements_iter_local()
+        if has_full and has_local:
+            self._wrapped_source: WeightSource = _DualVerifiedWeightSource(source, self)
+        elif has_full:
+            self._wrapped_source = _FullVerifiedWeightSource(source, self)
+        elif has_local:
+            self._wrapped_source = _LocalVerifiedWeightSource(source, self)
+        else:
+            raise TypeError(
+                f"{type(source).__name__} implements neither iter_full nor iter_local"
+            )
+        self._wrapped_client = _VerifiedWeightSyncClient(client, self)
+
+    @property
+    def source(self) -> WeightSource:
+        return self._wrapped_source
+
+    @property
+    def client(self) -> _VerifiedWeightSyncClient:
+        return self._wrapped_client
+
+    @property
+    def verifier(self) -> WeightSyncVerifier | None:
+        return self._verifier
+
+    @property
+    def step_count(self) -> int:
+        return self._step_count
+
+    @property
+    def verified_steps(self) -> int:
+        """Number of sync steps whose verification check completed."""
+        return self._verified_steps
+
+    def _get_local_boxes(self) -> tuple[dict[str, Box], frozenset[str]]:
+        if self._local_boxes_cache is None:
+            boxes: dict[str, Box] = {}
+            declared: list[str] = []
+            for meta in self._inner_source.metadata:
+                declared.append(meta.name)
+                box = local_box_for_param_meta(meta, self._trainer_rank)
+                if box is not None:
+                    boxes[meta.name] = box
+            self._local_boxes_cache = (boxes, frozenset(declared))
+        return self._local_boxes_cache
+
+    def _close_session(self) -> None:
+        session, self._active_session = self._active_session, None
+        if session is not None:
+            session.__exit__(None, None, None)
+
+    def _ensure_verifier(self) -> WeightSyncVerifier:
+        if self._verifier is None:
+            metas_wire = serialize_param_metadata(self._inner_source.metadata)
+            plan_dicts = self._inner_client.get_weight_shard_plans(metas_wire)
+            self._verifier = WeightSyncVerifier.from_plan_dicts(
+                plan_dicts, max_batch_bytes=self._max_batch_bytes
+            )
+        return self._verifier
+
+    def _on_start_weight_update(self) -> None:
+        self._close_session()
+        next_step = self._step_count + 1
+        if (next_step - 1) % self.verify_every_n_steps != 0:
+            self._step_count = next_step
+            return
+        verifier = self._ensure_verifier()
+        self._step_count = next_step
+        session = verifier.step()
+        session.__enter__()
+        self._active_session = session
+
+    def _on_finish_weight_update(self, weight_version: str | None) -> None:
+        session = self._active_session
+        if session is None:
+            self._inner_client.finish_weight_update(weight_version)
+            return
+
+        verifier = self._verifier
+        assert verifier is not None
+        try:
+            expected_fps = session.fingerprints()
+            expected_payload = session.expected_fingerprints(compact=self.compact)
+            try:
+                self._inner_client.finish_weight_update(
+                    weight_version,
+                    expected_fingerprints=expected_payload,
+                    on_fingerprint_mismatch=self.on_mismatch,
+                )
+            except Exception as exc:
+                is_mismatch = isinstance(
+                    exc, WeightFingerprintMismatchError
+                ) or _MISMATCH_ERROR_PREFIX in str(exc)
+                if (
+                    is_mismatch
+                    and self.diagnose_on_mismatch
+                    and self.compact
+                    and hasattr(self._inner_client, "get_last_weight_fingerprints")
+                ):
+                    try:
+                        actual_dicts = self._inner_client.get_last_weight_fingerprints(
+                            include_shards=True
+                        )
+                        diffs = verifier.diagnose_mismatch(expected_fps, actual_dicts)
+                    except Exception:
+                        logger.warning(
+                            "Failed to fetch worker shards for mismatch triage",
+                            exc_info=True,
+                        )
+                    else:
+                        bad = [d for d in diffs.values() if not d.match]
+                        if bad:
+                            summary = "; ".join(d.summary() for d in bad)
+                            report = (
+                                exc.report
+                                if isinstance(exc, WeightFingerprintMismatchError)
+                                else None
+                            )
+                            raise WeightFingerprintMismatchError(
+                                f"{_MISMATCH_ERROR_PREFIX}: {summary}",
+                                diff=bad[0],
+                                report=report,
+                            ) from exc
+                raise
+            self._verified_steps += 1
+        finally:
+            self._close_session()

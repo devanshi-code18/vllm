@@ -37,6 +37,15 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.distributed.weight_transfer import (
+    VerifiedWeightSyncCoordinator,
+    WeightFingerprintMismatchError,
+    WeightSyncVerifier,
+    WeightTransferTrainerFactory,
+    broadcast_shard_plans,
+    gather_and_merge_partials,
+    serialize_param_metadata,
+)
 from vllm.distributed.weight_transfer.base import (
     ParamMeta,
     Replicate,
@@ -45,19 +54,19 @@ from vllm.distributed.weight_transfer.base import (
     WeightSource,
 )
 from vllm.distributed.weight_transfer.clients import LLMWeightSyncClient
-from vllm.distributed.weight_transfer.inproc_engine import InprocWeightTransferEngine
+from vllm.distributed.weight_transfer.inproc_engine import (
+    InprocTrainerInitInfo,
+    InprocWeightTransferEngine,
+)
 from vllm.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
 from vllm.distributed.weight_transfer.m2n_engine import M2NWeightTransferEngine
 from vllm.distributed.weight_transfer.packed_tensor import PackedIpcConsumer
 from vllm.distributed.weight_transfer.verification import (
-    WeightFingerprintMismatchError,
-    WeightSyncVerifier,
     compact_fingerprint_dict,
     deserialize_param_metadata,
     local_box_for_param_meta,
     param_metadata_manifest,
     plan_matches_manifest,
-    serialize_param_metadata,
     verify_worker_fingerprint,
 )
 from vllm.entrypoints.rl.offline import RLOfflineMixin
@@ -801,6 +810,321 @@ def test_verification_edge_cases_abort_cleanup_and_fail_closed_guards(
     assert abort_calls == 1
 
 
+@pytest.mark.cpu_test
+def test_verified_weight_sync_coordinator_inproc_cadence_and_auto_triage(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """End-to-end VerifiedWeightSyncCoordinator + InprocTrainerWeightTransferEngine:
+    - Preserves `implements_iter_full` / `implements_iter_local` accurately.
+    - `verify_every_n_steps=2` verifies steps 1 & 3 and skips step 2.
+    - Auto-triages compact mismatch into exact corrupted HF `(name, box)` key.
+    - Cleans up active session if `update_weights` raises mid-step.
+    """
+    shapes = _toy_shapes()
+    w0 = _toy_checkpoint(shapes, seed=60)
+    model = _ToyDirectMoEModel()
+    worker, _ = _make_direct_worker(model, w0, monkeypatch=monkeypatch)
+
+    class _WorkerBackedClient:
+        """Minimal `VLLMWeightSyncClient` + verification RPCs backed by `worker`."""
+
+        def __init__(self, w: Worker) -> None:
+            self.w = w
+            self.corrupt_next_key: str | None = None
+            self.raise_on_update = False
+
+        def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+            Worker.init_weight_transfer_engine(self.w, init_info)
+
+        def shutdown_weight_transfer_engine(self) -> None:
+            Worker.shutdown_weight_transfer_engine(self.w)
+
+        def start_weight_update(self) -> None:
+            Worker.start_weight_update(self.w)
+
+        def get_weight_shard_plans(
+            self, metadata: list[dict[str, Any]] | None = None
+        ) -> list[dict[str, Any]]:
+            return [Worker.get_weight_shard_plan(self.w, metadata=metadata)]
+
+        def update_weights(self, update_info: dict[str, Any] | list[dict[str, Any]]):
+            assert isinstance(update_info, dict)
+            if self.raise_on_update:
+                self.w._end_weight_update(refresh=False)
+                raise RuntimeError("transport_drop")
+            weights = update_info["weights"]
+            if self.corrupt_next_key is not None:
+                key = self.corrupt_next_key
+                self.corrupt_next_key = None
+
+                def _corrupt(it):
+                    for n, t in it:
+                        if n == key:
+                            bad = t.clone()
+                            bad.reshape(-1).view(torch.uint8)[0] ^= 1
+                            yield n, bad
+                        else:
+                            yield n, t
+
+                weights = _corrupt(weights)
+            Worker.update_weights(self.w, {"weights": weights})
+
+        def get_last_weight_fingerprints(
+            self, *, include_shards: bool = True
+        ) -> list[dict[str, Any] | None]:
+            return [
+                Worker.get_last_weight_fingerprint(
+                    self.w, include_shards=include_shards
+                )
+            ]
+
+        def finish_weight_update(
+            self,
+            weight_version: str | None = None,
+            *,
+            expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+            fingerprint_metadata: list[dict[str, Any]] | None = None,
+            on_fingerprint_mismatch: Any = "raise",
+        ) -> None:
+            Worker.finish_weight_update(
+                self.w,
+                expected_fingerprints=expected_fingerprints,
+                fingerprint_metadata=fingerprint_metadata,
+                on_fingerprint_mismatch=on_fingerprint_mismatch,
+            )
+
+    class _FullOnlySource(WeightSource):
+        def __init__(self, weights: dict[str, torch.Tensor]) -> None:
+            self.weights = weights
+
+        @cached_property
+        def metadata(self) -> list[ParamMeta]:
+            return [
+                ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in self.weights.items()
+            ]
+
+        def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+            yield from self.weights.items()
+
+    class _LocalOnlySource(WeightSource):
+        @cached_property
+        def metadata(self) -> list[ParamMeta]:
+            return [ParamMeta("q.weight", BF16, (8, 8))]
+
+        def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+            yield "q.weight", w0["q.weight"]
+
+    src = _FullOnlySource(_toy_checkpoint(shapes, seed=61))
+    raw_client = _WorkerBackedClient(worker)
+    coord = VerifiedWeightSyncCoordinator(
+        source=src,
+        client=raw_client,
+        verify_every_n_steps=2,
+        on_mismatch="raise",
+        compact=True,
+        diagnose_on_mismatch=True,
+    )
+    assert isinstance(coord.client, VLLMWeightSyncClient)
+    assert coord.source.implements_iter_full()
+    assert not coord.source.implements_iter_local()
+
+    local_coord = VerifiedWeightSyncCoordinator(
+        source=_LocalOnlySource(), client=raw_client
+    )
+    assert local_coord.source.implements_iter_local()
+    assert not local_coord.source.implements_iter_full()
+
+    trainer = WeightTransferTrainerFactory.trainer_init(
+        InprocTrainerInitInfo(rank=0), client=coord.client, source=coord.source
+    )
+
+    # Step 1: verified (step 1 % 2 == 1 -> checked)
+    trainer.send_weights()
+    assert coord.step_count == 1 and coord.verified_steps == 1
+    assert coord.verifier is not None
+
+    # Step 2: unverified cadence step -> passes without hashing
+    src.weights = _toy_checkpoint(shapes, seed=62)
+    trainer.send_weights()
+    assert coord.step_count == 2 and coord.verified_steps == 1
+
+    # Step 3: verified step with 1-bit corruption -> auto-diagnosed exact shard!
+    src.weights = _toy_checkpoint(shapes, seed=63)
+    raw_client.corrupt_next_key = "experts.1.up"
+    with pytest.raises(WeightFingerprintMismatchError) as exc_info:
+        trainer.send_weights()
+    assert exc_info.value.diff is not None
+    assert [m.key for m in exc_info.value.diff.mismatched] == ["experts.1.up[0:4,0:8]"]
+    assert "experts.1.up[0:4,0:8]" in str(exc_info.value)
+    assert coord.step_count == 3 and coord.verified_steps == 1
+
+    # Transport error mid-update cleans up session and leaves no pending tensors
+    src.weights = _toy_checkpoint(shapes, seed=64)
+    raw_client.raise_on_update = True
+    coord_every = VerifiedWeightSyncCoordinator(
+        source=src, client=raw_client, verify_every_n_steps=1
+    )
+    trainer_every = WeightTransferTrainerFactory.trainer_init(
+        InprocTrainerInitInfo(rank=0),
+        client=coord_every.client,
+        source=coord_every.source,
+    )
+    with pytest.raises(RuntimeError, match="transport_drop"):
+        trainer_every.send_weights()
+    assert coord_every._active_session is None
+    assert coord_every.verifier is not None
+    assert len(coord_every.verifier._acc._pending_tensors) == 0
+
+    # Non-verification client (e.g. HTTPVLLMWeightSyncClient) fails fast in __init__
+    from vllm.distributed.weight_transfer import HTTPVLLMWeightSyncClient
+
+    with pytest.raises(TypeError, match="get_weight_shard_plans"):
+        VerifiedWeightSyncCoordinator(
+            source=src, client=HTTPVLLMWeightSyncClient("http://localhost:8000")
+        )
+
+    # Stringified MultiprocExecutor / MPClient RPC error still triggers auto-triage
+    class _StringifyingClient(_WorkerBackedClient):
+        def finish_weight_update(
+            self,
+            weight_version: str | None = None,
+            *,
+            expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+            fingerprint_metadata: list[dict[str, Any]] | None = None,
+            on_fingerprint_mismatch: Any = "raise",
+        ) -> None:
+            try:
+                super().finish_weight_update(
+                    weight_version,
+                    expected_fingerprints=expected_fingerprints,
+                    fingerprint_metadata=fingerprint_metadata,
+                    on_fingerprint_mismatch=on_fingerprint_mismatch,
+                )
+            except WeightFingerprintMismatchError as e:
+                raise RuntimeError(
+                    f"Call to collective_rpc method failed: {e}"
+                ) from None
+
+    str_client = _StringifyingClient(worker)
+    str_client.corrupt_next_key = "experts.1.up"
+    coord_mp = VerifiedWeightSyncCoordinator(
+        source=src, client=str_client, verify_every_n_steps=1, compact=True
+    )
+    trainer_mp = WeightTransferTrainerFactory.trainer_init(
+        InprocTrainerInitInfo(rank=0), client=coord_mp.client, source=coord_mp.source
+    )
+    with pytest.raises(WeightFingerprintMismatchError) as exc_mp:
+        trainer_mp.send_weights()
+    assert exc_mp.value.diff is not None
+    assert [m.key for m in exc_mp.value.diff.mismatched] == ["experts.1.up[0:4,0:8]"]
+
+    # Source iterator error closes active session even outside client.update_weights
+    class _FailingSource(WeightSource):
+        @cached_property
+        def metadata(self) -> list[ParamMeta]:
+            return src.metadata
+
+        def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+            yield "q.weight", w0["q.weight"]
+            raise RuntimeError("source_boom")
+
+    raw_client.raise_on_update = False
+    coord_fail = VerifiedWeightSyncCoordinator(
+        source=_FailingSource(), client=raw_client
+    )
+    coord_fail.client.start_weight_update()
+    with pytest.raises(RuntimeError, match="source_boom"):
+        list(coord_fail.source.iter_full())
+    assert coord_fail._active_session is None
+    assert coord_fail.verifier is not None
+    assert len(coord_fail.verifier._acc._pending_tensors) == 0
+
+
+@pytest.mark.cpu_test
+def test_distributed_helpers_broadcast_and_gather_four_rank_ep(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`broadcast_shard_plans` and `gather_and_merge_partials` work cleanly across
+    single-rank and multi-rank distributed groups over 4 EP engine ranks."""
+    shapes = _toy_shapes(num_experts=4)
+    w0 = _toy_checkpoint(shapes, seed=70)
+    w1 = _toy_checkpoint(shapes, seed=71)
+    metas_wire = serialize_param_metadata(
+        [ParamMeta(n, dt, sh) for n, (sh, dt) in shapes.items()]
+    )
+
+    workers: list[Worker] = []
+    plan_dicts: list[dict[str, Any]] = []
+    for ep in range(4):
+        m = _ToyDirectMoEModel(ep_rank=ep, ep_size=4, num_experts=4)
+        w, _ = _make_direct_worker(
+            m, w0, rank_id=f"dp0:pp0:pcp0:tp{ep}", monkeypatch=monkeypatch
+        )
+        Worker.start_weight_update(w)
+        plan_dicts.append(Worker.get_weight_shard_plan(w, metadata=metas_wire))
+        Worker.update_weights(w, {"weights": w1.items()})
+        workers.append(w)
+
+    # Single-rank / uninitialized fallback
+    assert broadcast_shard_plans(plan_dicts) == plan_dicts
+    with pytest.raises(ValueError, match="cannot be None"):
+        broadcast_shard_plans(None)
+
+    # Simulate 2-rank trainer broadcast + all_gather_object over 4 EP engine ranks
+    verifier = WeightSyncVerifier.from_plan_dicts(plan_dicts)
+    rank0_weights = {
+        k: v
+        for k, v in w1.items()
+        if not k.startswith("experts.") or int(k.split(".")[1]) < 2
+    }
+    rank1_weights = {
+        k: v
+        for k, v in w1.items()
+        if k.startswith("experts.") and int(k.split(".")[1]) >= 2
+    }
+    with verifier.step() as s0:
+        for k, v in rank0_weights.items():
+            s0.update(k, v)
+        p0 = s0.partial_digests()
+    with verifier.step() as s1:
+        for k, v in rank1_weights.items():
+            s1.update(k, v)
+        p1 = s1.partial_digests()
+
+    # Monkeypatch torch.distributed collectives to verify multi-rank path on CPU
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 2)
+
+    bcast_kwargs: list[dict[str, Any]] = []
+
+    def _fake_bcast(obj_list, **kwargs):
+        bcast_kwargs.append(kwargs)
+        obj_list[0] = plan_dicts
+
+    def _fake_allgather(out_list, obj, group=None):
+        out_list[0] = p0
+        out_list[1] = p1
+
+    monkeypatch.setattr("torch.distributed.broadcast_object_list", _fake_bcast)
+    monkeypatch.setattr("torch.distributed.all_gather_object", _fake_allgather)
+
+    assert broadcast_shard_plans(None, src=0) == plan_dicts
+    assert bcast_kwargs[-1] == {"src": 0}
+    # Subgroup broadcast uses group_src so subgroups without global rank 0 work
+    fake_subgroup = object()
+    assert (
+        broadcast_shard_plans(None, src=0, group=fake_subgroup)  # type: ignore[arg-type]
+        == plan_dicts
+    )
+    assert bcast_kwargs[-1] == {"group_src": 0, "group": fake_subgroup}
+    expected = gather_and_merge_partials(p0, verifier, compact=True)
+    assert set(expected) == {f"dp0:pp0:pcp0:tp{ep}" for ep in range(4)}
+
+    for w in workers:
+        rep = Worker.finish_weight_update(w, expected_fingerprints=expected)
+        assert rep is not None and rep["match"] is True
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="GPU direct-reload worker test requires CUDA"
 )
@@ -950,6 +1274,82 @@ def test_gpu_worker_tiny_qwen3_moe_verified_reload_and_negctl(
             diff = verifier.diagnose_mismatch(exp_fps, [last])[plan_dict["rank_id"]]
             assert not diff.match
             assert [m.key for m in diff.mismatched] == [exp_spec.key]
+
+            # Step 3: VerifiedWeightSyncCoordinator + InprocTrainerWeightTransferEngine
+            class _GpuDictSource(WeightSource):
+                def __init__(self, weights: dict[str, torch.Tensor]) -> None:
+                    self.weights = weights
+
+                @cached_property
+                def metadata(self) -> list[ParamMeta]:
+                    return [
+                        ParamMeta(n, t.dtype, tuple(t.shape))
+                        for n, t in self.weights.items()
+                    ]
+
+                def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+                    yield from self.weights.items()
+
+            class _GpuWorkerClient:
+                def __init__(self, w: Worker) -> None:
+                    self.w = w
+
+                def init_weight_transfer_engine(self, init_info: dict[str, Any]):
+                    Worker.init_weight_transfer_engine(self.w, init_info)
+
+                def shutdown_weight_transfer_engine(self) -> None:
+                    Worker.shutdown_weight_transfer_engine(self.w)
+
+                def start_weight_update(self) -> None:
+                    Worker.start_weight_update(self.w)
+
+                def get_weight_shard_plans(
+                    self, metadata: list[dict[str, Any]] | None = None
+                ) -> list[dict[str, Any]]:
+                    return [Worker.get_weight_shard_plan(self.w, metadata=metadata)]
+
+                def update_weights(self, update_info: dict[str, Any]):
+                    Worker.update_weights(self.w, update_info)
+
+                def get_last_weight_fingerprints(
+                    self, *, include_shards: bool = True
+                ) -> list[dict[str, Any] | None]:
+                    return [
+                        Worker.get_last_weight_fingerprint(
+                            self.w, include_shards=include_shards
+                        )
+                    ]
+
+                def finish_weight_update(
+                    self,
+                    weight_version: str | None = None,
+                    *,
+                    expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+                    fingerprint_metadata: list[dict[str, Any]] | None = None,
+                    on_fingerprint_mismatch: Any = "raise",
+                ) -> None:
+                    Worker.finish_weight_update(
+                        self.w,
+                        expected_fingerprints=expected_fingerprints,
+                        fingerprint_metadata=fingerprint_metadata,
+                        on_fingerprint_mismatch=on_fingerprint_mismatch,
+                    )
+
+            coord = VerifiedWeightSyncCoordinator(
+                source=_GpuDictSource(w2),
+                client=_GpuWorkerClient(worker),
+                verify_every_n_steps=1,
+                compact=True,
+                diagnose_on_mismatch=True,
+            )
+            trainer = WeightTransferTrainerFactory.trainer_init(
+                InprocTrainerInitInfo(rank=0),
+                client=coord.client,
+                source=coord.source,
+            )
+            trainer.send_weights()
+            assert coord.step_count == 1 and coord.verified_steps == 1
+            assert not Worker.has_incomplete_weight_update(worker)
     finally:
         if need_cleanup:
             destroy_model_parallel()
