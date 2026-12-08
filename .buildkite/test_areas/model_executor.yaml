@@ -108,10 +108,12 @@ steps:
   - vllm/model_executor/model_loader/weight_fingerprint.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/distributed/weight_transfer/
+  - vllm/entrypoints/rl/offline.py
   - vllm/model_executor/utils.py
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - tests/distributed/test_weight_sync_verification.py
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_reload_refit.py
@@ -122,6 +124,7 @@ steps:
   - export PYTHONFAULTHANDLER=1
   - >-
     pytest -v -s
+    tests/distributed/test_weight_sync_verification.py
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
     tests/model_executor/model_loader/test_weight_fingerprint.py

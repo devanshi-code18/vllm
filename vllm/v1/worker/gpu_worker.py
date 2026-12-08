@@ -6,12 +6,13 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Iterable
+import weakref
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -241,6 +242,9 @@ class Worker(WorkerBase):
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
         self._weight_update_kv_cache_loan = ExitStack()
+        # Cached LoadPlans and latest fingerprint for opt-in weight-sync verification.
+        self._weight_fingerprint_plans: dict[int, tuple[Any, ...]] = {}
+        self._last_weight_fingerprint: Any = None
 
         # Worker profiler. Enabled and configured through profiler_config.
         # Profiler wrapper is created lazily in profile() when start is called,
@@ -402,7 +406,10 @@ class Worker(WorkerBase):
 
     def _weight_checksum_prefix(self) -> str:
         # data_parallel_rank is 0 in dense workers; only the index is unique.
-        dp = self.parallel_config.data_parallel_index
+        parallel_config = getattr(self, "parallel_config", None)
+        if parallel_config is None:
+            parallel_config = self.vllm_config.parallel_config
+        dp = parallel_config.data_parallel_index
         pp = get_pp_group().rank_in_group
         pcp = get_pcp_group().rank_in_group
         tp = get_tp_group().rank_in_group
@@ -1822,14 +1829,203 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         self._weight_update_active = False
         self._weight_update_kv_cache_loan.close()
+        if not refresh and hasattr(self.weight_transfer_engine, "abort_weight_update"):
+            self.weight_transfer_engine.abort_weight_update()
         self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self) -> None:
-        """Finish the current weight update session."""
+    def _weight_fingerprint_rank_id(self) -> str:
+        return self._weight_checksum_prefix().rstrip(":")
+
+    def _weight_fingerprint_target_model(self) -> nn.Module:
+        if self.weight_transfer_engine is not None:
+            return self.weight_transfer_engine.model
+        return self.model_runner.get_model()
+
+    def _resolve_weight_fingerprint_plan(
+        self,
+        model: nn.Module,
+        metadata: Sequence[Mapping[str, Any]] | None,
+        *,
+        allow_build: bool,
+    ) -> Any:
+        from vllm.distributed.weight_transfer.verification import (
+            deserialize_param_metadata,
+            param_metadata_manifest,
+            plan_matches_manifest,
+        )
+        from vllm.model_executor.model_loader.reload import LoadPlan, plan_loads
+
+        metas = deserialize_param_metadata(metadata) if metadata is not None else None
+        manifest = param_metadata_manifest(metas) if metas is not None else None
+
+        engine = self.weight_transfer_engine
+        engine_plan = (
+            getattr(engine, "_plan", None)
+            if engine is not None and model is getattr(engine, "_default_model", None)
+            else None
+        )
+        if isinstance(engine_plan, LoadPlan) and (
+            manifest is None or plan_matches_manifest(engine_plan, manifest)
+        ):
+            return engine_plan
+
+        cache: dict[int, tuple[Any, ...]] | None = getattr(
+            self, "_weight_fingerprint_plans", None
+        )
+        if cache is None:
+            cache = {}
+            self._weight_fingerprint_plans = cache
+
+        mid = id(model)
+        hit = cache.get(mid)
+        if hit is not None and hit[0]() is model:
+            cached_manifest, cached_plan = hit[1], hit[2]
+            if (
+                manifest is None
+                or cached_manifest == manifest
+                or plan_matches_manifest(cached_plan, manifest)
+            ):
+                return cached_plan
+
+        if not allow_build:
+            raise RuntimeError(
+                "No cached LoadPlan matching this update; call "
+                "get_weight_shard_plan(metadata) before update_weights() so "
+                "plan_loads traces before live weights are written."
+            )
+        if metas is None or manifest is None:
+            raise RuntimeError(
+                "No cached LoadPlan for weight verification on this rank; "
+                "pass metadata to get_weight_shard_plan(metadata) during an "
+                "active direct reload."
+            )
+        plan = plan_loads(model, metas)
+        cache[mid] = (weakref.ref(model), manifest, plan)
+        weakref.finalize(model, cache.pop, mid, None)
+        return plan
+
+    def get_weight_shard_plan(
+        self, metadata: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Export this worker's owned checkpoint shards from `LoadPlan`.
+
+        Call during an active direct reload before `update_weights()` (or
+        after a `LoadPlan` has been cached on this worker) so the trainer can
+        compute matching per-rank fingerprints on every RL step.
+        """
+        from vllm.model_executor.model_loader.weight_fingerprint import (
+            export_shard_plan,
+        )
+
+        with set_current_vllm_config(self.vllm_config):
+            model = self._weight_fingerprint_target_model()
+            plan = self._resolve_weight_fingerprint_plan(
+                model, metadata, allow_build=True
+            )
+            rank_id = self._weight_fingerprint_rank_id()
+            return export_shard_plan(plan, rank_id=rank_id).to_dict()
+
+    def compute_weight_fingerprint(
+        self,
+        metadata: list[dict[str, Any]] | None = None,
+        *,
+        include_shards: bool = False,
+    ) -> dict[str, Any]:
+        """Compute this worker's GPU BLAKE3-256 weight fingerprint.
+
+        During an active direct reload, hashes pre-PWAL checkpoint-layout
+        destination shards via the cached `LoadPlan`. Outside direct reload
+        (when `metadata` is omitted), hashes live runtime parameters.
+        """
+        from vllm.distributed.weight_transfer.verification import (
+            compact_fingerprint_dict,
+        )
+        from vllm.model_executor.model_loader.reload.direct import (
+            direct_reload_active,
+        )
+        from vllm.model_executor.model_loader.weight_fingerprint import (
+            fingerprint_planned_weights,
+            fingerprint_runtime_weights,
+        )
+
+        with set_current_vllm_config(self.vllm_config):
+            model = self._weight_fingerprint_target_model()
+            rank_id = self._weight_fingerprint_rank_id()
+            device = getattr(self, "device", None)
+            if device is not None and device.type != "cpu":
+                torch.accelerator.synchronize()
+            if direct_reload_active(model) or metadata is not None:
+                plan = self._resolve_weight_fingerprint_plan(
+                    model, metadata, allow_build=False
+                )
+                fp = fingerprint_planned_weights(plan, model=model, rank_id=rank_id)
+            else:
+                fp = fingerprint_runtime_weights(model, rank_id=rank_id)
+            self._last_weight_fingerprint = fp
+            return fp.to_dict() if include_shards else compact_fingerprint_dict(fp)
+
+    def get_last_weight_fingerprint(
+        self, *, include_shards: bool = True
+    ) -> dict[str, Any] | None:
+        """Return the last fingerprint computed on this worker (for mismatch triage)."""
+        from vllm.distributed.weight_transfer.verification import (
+            compact_fingerprint_dict,
+        )
+
+        fp = getattr(self, "_last_weight_fingerprint", None)
+        if fp is None:
+            return None
+        return fp.to_dict() if include_shards else compact_fingerprint_dict(fp)
+
+    def verify_weight_update(
+        self,
+        expected_fingerprints: dict[str, dict[str, Any]],
+        *,
+        metadata: list[dict[str, Any]] | None = None,
+        on_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> dict[str, Any]:
+        """Verify pre-PWAL direct-reloaded weights against trainer fingerprints."""
+        from vllm.distributed.weight_transfer.verification import (
+            verify_worker_fingerprint,
+        )
+        from vllm.model_executor.model_loader.weight_fingerprint import (
+            fingerprint_planned_weights,
+        )
+
+        with set_current_vllm_config(self.vllm_config):
+            model = self._weight_fingerprint_target_model()
+            device = getattr(self, "device", None)
+            if device is not None and device.type != "cpu":
+                torch.accelerator.synchronize()
+            plan = self._resolve_weight_fingerprint_plan(
+                model, metadata, allow_build=False
+            )
+            rank_id = self._weight_fingerprint_rank_id()
+            actual_fp = fingerprint_planned_weights(plan, model=model, rank_id=rank_id)
+            self._last_weight_fingerprint = actual_fp
+            return verify_worker_fingerprint(
+                expected_fingerprints, actual_fp, on_mismatch=on_mismatch
+            )
+
+    def finish_weight_update(
+        self,
+        expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+        *,
+        fingerprint_metadata: list[dict[str, Any]] | None = None,
+        on_fingerprint_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> dict[str, Any] | None:
+        """Finish the current weight update session.
+
+        When `expected_fingerprints` is supplied, verifies this rank's
+        checkpoint-layout destination shards against the trainer's fingerprint
+        right before post-load processing (PWAL). With
+        `on_fingerprint_mismatch="raise"` (default), a mismatch aborts the
+        finish before PWAL and leaves the update marked incomplete.
+        """
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1838,8 +2034,15 @@ class Worker(WorkerBase):
                 "finish_weight_update called without a matching start_weight_update."
             )
 
+        verification_result: dict[str, Any] | None = None
         with set_current_vllm_config(self.vllm_config):
             try:
+                if expected_fingerprints is not None:
+                    verification_result = self.verify_weight_update(
+                        expected_fingerprints,
+                        metadata=fingerprint_metadata,
+                        on_mismatch=on_fingerprint_mismatch,
+                    )
                 self.weight_transfer_engine.finish_weight_update()
             except BaseException:
                 # a failed finish cannot be retried: end the session so that
@@ -1854,6 +2057,7 @@ class Worker(WorkerBase):
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
+        return verification_result
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
@@ -1873,6 +2077,9 @@ class Worker(WorkerBase):
 
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
+        if plans := getattr(self, "_weight_fingerprint_plans", None):
+            plans.clear()
+        self._last_weight_fingerprint = None
 
         self.elastic_ep_executor.shutdown()
 

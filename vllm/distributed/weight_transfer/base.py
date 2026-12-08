@@ -548,6 +548,9 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
         """
         raise NotImplementedError
 
+    def abort_weight_update(self) -> None:
+        """Release per-update transport buffers on an aborted update (no PWAL)."""
+
     def update_weights(self, update_info: dict[str, Any]) -> None:
         """Receive one weight update chunk and load it into the model.
 

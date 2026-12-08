@@ -476,6 +476,10 @@ class M2NWeightTransferEngine(
         finally:
             self._staging = None
 
+    def abort_weight_update(self) -> None:
+        """Release the staging buffer when an update aborts before finish."""
+        self._staging = None
+
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Stream the agreed destinations, yielding only fallbacks to the loader."""
         if self._handle is None or self.model_update_group is None:

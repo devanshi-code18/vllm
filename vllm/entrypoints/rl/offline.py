@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any, Literal
+
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
@@ -53,11 +55,62 @@ class RLOfflineMixin(OfflineInferenceMixin):
             "update_weights", kwargs={"update_info": update_info_dict}
         )
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        self.llm_engine.collective_rpc("finish_weight_update")
+    def get_weight_shard_plans(
+        self, metadata: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Export per-worker `RankShardPlan` dicts for layout-aware verification."""
+        kwargs = {"metadata": metadata} if metadata is not None else None
+        return self.llm_engine.collective_rpc("get_weight_shard_plan", kwargs=kwargs)
+
+    def verify_weight_update(
+        self,
+        expected_fingerprints: dict[str, dict[str, Any]],
+        *,
+        metadata: list[dict[str, Any]] | None = None,
+        on_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> list[dict[str, Any]]:
+        """Verify pre-PWAL direct-reloaded weights across all workers."""
+        return self.llm_engine.collective_rpc(
+            "verify_weight_update",
+            kwargs={
+                "expected_fingerprints": expected_fingerprints,
+                "metadata": metadata,
+                "on_mismatch": on_mismatch,
+            },
+        )
+
+    def get_last_weight_fingerprints(
+        self, *, include_shards: bool = True
+    ) -> list[dict[str, Any] | None]:
+        """Fetch each worker's latest computed fingerprint (for mismatch triage)."""
+        return self.llm_engine.collective_rpc(
+            "get_last_weight_fingerprint", kwargs={"include_shards": include_shards}
+        )
+
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        *,
+        expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+        fingerprint_metadata: list[dict[str, Any]] | None = None,
+        on_fingerprint_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> list[dict[str, Any] | None] | None:
+        """Finish the weight update and optionally verify against trainer digests."""
+        if expected_fingerprints is None:
+            self.llm_engine.collective_rpc("finish_weight_update")
+            result: list[dict[str, Any] | None] | None = None
+        else:
+            result = self.llm_engine.collective_rpc(
+                "finish_weight_update",
+                kwargs={
+                    "expected_fingerprints": expected_fingerprints,
+                    "fingerprint_metadata": fingerprint_metadata,
+                    "on_fingerprint_mismatch": on_fingerprint_mismatch,
+                },
+            )
         if weight_version is not None:
             self.llm_engine.set_weight_version(weight_version)
+        return result
 
     def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""

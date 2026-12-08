@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """IPC-based weight transfer engine using CUDA IPC for communication."""
 
+import contextlib
 import pickle
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, ClassVar, Self
@@ -170,6 +171,13 @@ class IPCWeightTransferEngine(
         if consumer is not None:
             consumer.close()  # raises if the transfer was cut short
         finish_reload(self.model, self.model_config, self.device)
+
+    def abort_weight_update(self) -> None:
+        """Release the packed IPC buffer on an aborted update without masking errors."""
+        consumer, self._packed_consumer = self._packed_consumer, None
+        if consumer is not None:
+            with contextlib.suppress(RuntimeError):
+                consumer.close()
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via CUDA IPC handles and load them.

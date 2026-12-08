@@ -11,7 +11,7 @@ Imports of `ray` / `requests` are deferred to call time so this module is
 importable without those packages installed.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -140,10 +140,87 @@ class RayVLLMWeightSyncClient:
         request = WeightTransferUpdateRequest(update_info=update_info)
         ray.get([h.update_weights.remote(request) for h in self.handles])
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def get_weight_shard_plans(
+        self, metadata: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Export per-worker shard plans across all Ray handles.
+
+        Each actor in `self.handles` must have a distinct `data_parallel_index`
+        so exported `rank_id`s are unique across the flattened list.
+        """
         import ray
 
-        ray.get([h.finish_weight_update.remote() for h in self.handles])
+        kwargs = {"metadata": metadata} if metadata is not None else None
+        per_actor = ray.get(
+            [
+                h.collective_rpc.remote("get_weight_shard_plan", kwargs=kwargs)
+                for h in self.handles
+            ]
+        )
+        return [plan for actor_plans in per_actor for plan in actor_plans]
+
+    def verify_weight_update(
+        self,
+        expected_fingerprints: dict[str, dict[str, Any]],
+        *,
+        metadata: list[dict[str, Any]] | None = None,
+        on_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> list[dict[str, Any]]:
+        import ray
+
+        kwargs = {
+            "expected_fingerprints": expected_fingerprints,
+            "metadata": metadata,
+            "on_mismatch": on_mismatch,
+        }
+        per_actor = ray.get(
+            [
+                h.collective_rpc.remote("verify_weight_update", kwargs=kwargs)
+                for h in self.handles
+            ]
+        )
+        return [report for actor_reports in per_actor for report in actor_reports]
+
+    def get_last_weight_fingerprints(
+        self, *, include_shards: bool = True
+    ) -> list[dict[str, Any] | None]:
+        import ray
+
+        per_actor = ray.get(
+            [
+                h.collective_rpc.remote(
+                    "get_last_weight_fingerprint",
+                    kwargs={"include_shards": include_shards},
+                )
+                for h in self.handles
+            ]
+        )
+        return [fp for actor_fps in per_actor for fp in actor_fps]
+
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        *,
+        expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+        fingerprint_metadata: list[dict[str, Any]] | None = None,
+        on_fingerprint_mismatch: Literal["raise", "log"] = "raise",
+    ) -> None:
+        import ray
+
+        if expected_fingerprints is None:
+            ray.get([h.finish_weight_update.remote() for h in self.handles])
+        else:
+            kwargs = {
+                "expected_fingerprints": expected_fingerprints,
+                "fingerprint_metadata": fingerprint_metadata,
+                "on_fingerprint_mismatch": on_fingerprint_mismatch,
+            }
+            ray.get(
+                [
+                    h.collective_rpc.remote("finish_weight_update", kwargs=kwargs)
+                    for h in self.handles
+                ]
+            )
         if weight_version is not None:
             ray.get(
                 [h.update_weight_version.remote(weight_version) for h in self.handles]
@@ -168,5 +245,41 @@ class LLMWeightSyncClient:
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self.llm.update_weights({"update_info": update_info})
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
-        self.llm.finish_weight_update(weight_version)
+    def get_weight_shard_plans(
+        self, metadata: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        return self.llm.get_weight_shard_plans(metadata)
+
+    def verify_weight_update(
+        self,
+        expected_fingerprints: dict[str, dict[str, Any]],
+        *,
+        metadata: list[dict[str, Any]] | None = None,
+        on_mismatch: Literal["raise", "log", "return"] = "raise",
+    ) -> list[dict[str, Any]]:
+        return self.llm.verify_weight_update(
+            expected_fingerprints, metadata=metadata, on_mismatch=on_mismatch
+        )
+
+    def get_last_weight_fingerprints(
+        self, *, include_shards: bool = True
+    ) -> list[dict[str, Any] | None]:
+        return self.llm.get_last_weight_fingerprints(include_shards=include_shards)
+
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        *,
+        expected_fingerprints: dict[str, dict[str, Any]] | None = None,
+        fingerprint_metadata: list[dict[str, Any]] | None = None,
+        on_fingerprint_mismatch: Literal["raise", "log"] = "raise",
+    ) -> None:
+        if expected_fingerprints is None:
+            self.llm.finish_weight_update(weight_version)
+            return
+        self.llm.finish_weight_update(
+            weight_version,
+            expected_fingerprints=expected_fingerprints,
+            fingerprint_metadata=fingerprint_metadata,
+            on_fingerprint_mismatch=on_fingerprint_mismatch,
+        )
