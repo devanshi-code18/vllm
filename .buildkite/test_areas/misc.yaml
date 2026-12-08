@@ -424,6 +424,7 @@ steps:
     - tests/v1
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+    - examples/rl/batch_invariance/moe_tp_ep_logprob_parity.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   device: cpu-small
@@ -440,6 +441,7 @@ steps:
     - pytest -v -s -m 'cpu_test' tests/v1/metrics
     - pytest -v -s tests/v1/determinism/test_tp_fusion_bi_pins.py
     - pytest -v -s tests/v1/determinism/test_moe_tp_ep_invariance_cpu.py
+    - pytest -v -s -m 'cpu_test' tests/v1/determinism/test_moe_tp_ep_trainer_parity.py
     - pytest -v -s tests/watermarking
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
@@ -1154,11 +1156,13 @@ steps:
     - vllm/models/common/ops/fused_allreduce_rms_norm.py
     - vllm/v1/attention
     - tests/v1/determinism/
+    - examples/rl/batch_invariance/moe_tp_ep_logprob_parity.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - export VLLM_TEST_CLEAN_GPU_MEMORY=1
     - pytest -v -s tests/v1/determinism/test_moe_tp_ep_invariance.py
+    - pytest -v -s -m 'distributed' tests/v1/determinism/test_moe_tp_ep_trainer_parity.py
     - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "(bs1_vs_bsN or without_batch_invariance_should_fail) and not online_fp8"
     - VLLM_TEST_TP_SIZE=4 VLLM_TEST_DISABLE_CUSTOM_AR=1 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN and not online_fp8"
     - VLLM_TP_SIZE=4 VLLM_NEEDLE_TRIALS=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
