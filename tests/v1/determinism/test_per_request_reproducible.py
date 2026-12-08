@@ -127,6 +127,102 @@ def test_default_cache_salt_cannot_reach_reproducible_blocks():
             llm.llm_engine.engine_core.shutdown()
 
 
+@skip_if_not_cuda
+@pytest.mark.timeout(900)
+def test_reproducible_prefix_namespace_under_mixed_load():
+    """Reproducible and default requests that share prompt prefixes, batched
+    together: a reproducible request hits only blocks other reproducible
+    requests wrote and decodes the bits of a cold run alone, whatever it is
+    batched with; default requests keep their own hits and never reach
+    reproducible blocks."""
+    rng = random.Random(2)
+    llm = LLM(
+        model="Qwen/Qwen3-1.7B",
+        attention_config={"backend": "FLASH_ATTN"},
+        reproducible="per-request",
+        max_model_len=2048,
+        max_num_batched_tokens=512,
+        max_num_seqs=64,
+        gpu_memory_utilization=0.4,
+    )
+    block_size = llm.llm_engine.vllm_config.cache_config.block_size
+    repro = SamplingParams(
+        temperature=0.0, max_tokens=16, logprobs=1, ignore_eos=True, reproducible=True
+    )
+    default = SamplingParams(temperature=0.7, max_tokens=32, ignore_eos=True)
+    # A distinct first suffix token per prompt: prompts share only the prefix.
+    first_tokens = iter(range(30001, 31000))
+
+    def tokens(n: int) -> list[int]:
+        return [rng.randint(1000, 30000) for _ in range(n)]
+
+    prefixes = [tokens(n) for n in (4 * block_size, 7 * block_size - 1, 643, 1000)]
+    hits = [len(p) // block_size * block_size for p in prefixes]
+
+    def prompts(per_prefix: int) -> list[list[int]]:
+        return [
+            p + [next(first_tokens)] + tokens(rng.randint(16, 90))
+            for p in prefixes
+            for _ in range(per_prefix)
+        ]
+
+    def generate(batch: list[tuple[list[int], SamplingParams]]):
+        order = rng.sample(range(len(batch)), len(batch))
+        outputs = llm.generate(
+            [TokensPrompt(prompt_token_ids=batch[i][0]) for i in order],
+            [batch[i][1] for i in order],
+            use_tqdm=False,
+        )
+        return [o for _, o in sorted(zip(order, outputs))]
+
+    def check_bits(output, ref, name: str):
+        lp, tok = _extract_step_logprobs(output)
+        assert tok == ref[1], f"{name}: tokens differ from cold"
+        assert torch.equal(lp, ref[0]), (
+            f"{name}: logprobs differ from cold; "
+            f"max abs diff {(lp - ref[0]).abs().max():.3e}"
+        )
+
+    try:
+        repro_ids = prompts(2)
+        cold = []
+        for ids in repro_ids:
+            assert llm.reset_prefix_cache()
+            (output,) = generate([(ids, repro)])
+            cold.append(_extract_step_logprobs(output))
+        assert llm.reset_prefix_cache()
+        generate([(ids, default) for ids in prompts(1)])
+
+        # Default blocks for every prefix are cached: reproducible requests
+        # miss them, then hit the blocks the first round wrote.
+        for round_ in (0, 1):
+            batch = [(ids, repro) for ids in repro_ids[round_::2]]
+            batch += [(ids, default) for ids in prompts(6)]
+            outputs = generate(batch)
+            for k, output in enumerate(outputs[: len(prefixes)]):
+                expected = hits[k] if round_ else 0
+                assert output.num_cached_tokens == expected, (
+                    f"round {round_}, prefix {k}: reproducible request hit "
+                    f"{output.num_cached_tokens} tokens, expected {expected}"
+                )
+                check_bits(output, cold[2 * k + round_], f"round {round_}, prefix {k}")
+            assert [o.num_cached_tokens for o in outputs[len(prefixes) :]] == [
+                h for h in hits for _ in range(6)
+            ], f"round {round_}: default requests lost their prefix hits"
+
+        # Only reproducible blocks are cached: default requests miss them.
+        assert llm.reset_prefix_cache()
+        for i, output in enumerate(generate([(ids, repro) for ids in repro_ids])):
+            check_bits(output, cold[i], f"all-reproducible batch, request {i}")
+        outputs = generate([(ids, default) for ids in prompts(1)])
+        assert [o.num_cached_tokens for o in outputs] == [0] * len(prefixes), (
+            "default requests hit reproducible blocks"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+
 def _cudagraph_memory_estimate(worker) -> int:
     """Runs on the worker: the CUDA graph memory reserved before KV sizing."""
     return worker.cudagraph_memory_estimate
