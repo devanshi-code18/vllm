@@ -1045,7 +1045,7 @@ def _prefill_chunks(scheduler, *requests) -> list[list[tuple[int, int]]]:
         scheduler.update_from_output(
             out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
         )
-    pytest.fail(f"a prefill never finished: {chunks}")
+    raise AssertionError(f"a prefill never finished: {chunks}")
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])

@@ -480,7 +480,7 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
             (alone,) = llm.generate([p], sp, use_tqdm=False)
             if enable_prefix_caching:
                 (other,) = llm.generate([p], sp, use_tqdm=False)
-                assert other.num_cached_tokens > 0
+                assert other.num_cached_tokens
             else:
                 # The filler's second chunk leaves `num_tokens - 1` of the budget.
                 filler = prompt(2 * budget - (num_tokens - 1))
