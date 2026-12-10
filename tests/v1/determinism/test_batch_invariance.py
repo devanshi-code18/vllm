@@ -502,11 +502,6 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
     not IS_GDN_MODEL or not GDN_FLASHINFER_PREFILL_SUPPORTED,
     reason="Requires a GDN model on Hopper/SM10x/SM12x with FlashInfer",
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/vllm-project/vllm/issues/73173: "
-    "#69488 forces Triton/FLA under VLLM_BATCH_INVARIANT.",
-)
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["no_pc", "pc"])
 def test_gdn_flashinfer_prefill_bs1_vs_bsN(enable_prefix_caching):
     """FlashInfer GDN prefill must run and match bs=1 vs bs=8 bitwise."""

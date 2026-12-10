@@ -166,6 +166,11 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+For Qwen GDN layers (Qwen3-Next, Qwen3.5, Qwen3.6), `VLLM_BATCH_INVARIANT=1`
+uses FlashInfer's GDN prefill kernel with context parallelism disabled
+(`use_cp=False`) on Hopper and Blackwell (SM90, SM10.x, SM12.x) when FlashInfer
+is available, and falls back to Triton/FLA otherwise.
+
 !!! warning
     Batch invariance under tensor parallelism is not yet supported for all-reduces whose size isn't a multiple of 16 bytes, for example a hidden size that isn't a multiple of 8 in fp16/bf16. Such tensors can switch between NCCL and custom all-reduce depending on batch size. All validated models meet this requirement.
 

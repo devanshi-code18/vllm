@@ -97,6 +97,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
@@ -352,6 +353,9 @@ def _resolve_gdn_prefill_backend(
       - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
       - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
+    * Under `VLLM_BATCH_INVARIANT`, FlashInfer prefill is still selected when
+      available (with context parallelism disabled, `use_cp=False`); otherwise
+      Triton/FLA is used.
 
     In-tree CuteDSL GDN prefill kernel is chosen when:
     * "cutedsl" is requested; (opt-in only)
@@ -470,16 +474,6 @@ def _resolve_gdn_prefill_backend(
     if not current_platform.is_cuda():
         return backend, "triton"
 
-    if envs.VLLM_BATCH_INVARIANT:
-        # Only the FLA chunks are per-request; FlashInfer is not covered.
-        if backend not in ("auto", "triton"):
-            logger.warning_once(
-                "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
-                "'%s' with 'triton'.",
-                backend,
-            )
-        return backend, "triton"
-
     supports_flashinfer = False
     supports_cutedsl = False
 
@@ -505,6 +499,24 @@ def _resolve_gdn_prefill_backend(
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
         supports_flashinfer = head_v_dim == 128
+
+    if envs.VLLM_BATCH_INVARIANT:
+        # FlashInfer's non-CP prefill (use_cp=False) is per-request; fall back
+        # to Triton/FLA when FlashInfer is unavailable or another backend was
+        # requested.
+        if (
+            backend in ("flashinfer", "auto")
+            and supports_flashinfer
+            and has_flashinfer()
+        ):
+            return backend, "flashinfer"
+        if backend not in ("auto", "triton"):
+            logger.warning_once(
+                "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
+                "'%s' with 'triton'.",
+                backend,
+            )
+        return backend, "triton"
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
         return backend, "flashinfer"
@@ -639,7 +651,11 @@ class ChunkGatedDeltaRule(CustomOp):
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
 
-        if backend in ("flashinfer", "cutedsl") and active_backend != backend:
+        if (
+            backend in ("flashinfer", "cutedsl")
+            and active_backend != backend
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
             logger.warning_once(
                 "GDN prefill backend '%s' is selected but cannot use this "
                 "kernel on the current platform. Falling back to Triton/FLA.",
@@ -690,6 +706,7 @@ class ChunkGatedDeltaRule(CustomOp):
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_cp=False if envs.VLLM_BATCH_INVARIANT else "auto",
         )
         if core_attn_out is not None:
             o_flat = o.squeeze(0).reshape(-1)
@@ -2061,8 +2078,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         # A one-slot pool, indexed like serving's int32 block-table slots.
         state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
+        cp_modes = (False,) if envs.VLLM_BATCH_INVARIANT else ("auto", False)
         for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
-            ("auto", False), (None, state_indices), checkpoint_configs
+            cp_modes, (None, state_indices), checkpoint_configs
         ):
             # Write rows rule out CP, and checkpoint slots come with them.
             if (use_cp and write_indices is not None) or (
@@ -2900,7 +2918,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # a few long sequences: FlashInfer takes it with fewer (sequence, head)
         # tiles than SMs on every GPU, and never with checkpoint slots.
         use_cp = (
-            attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            not envs.VLLM_BATCH_INVARIANT
+            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
             and (plan is None or plan.slots is None)
