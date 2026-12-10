@@ -199,3 +199,94 @@ def test_cuda_graph_replay_matches_eager():
 
     eager = enc(mm_kwargs["vision_pixels"], mm_kwargs["vision_grid_thw"])
     assert torch.equal(out[: eager.shape[0]], eager)
+
+
+@torch.inference_mode()
+def test_vision_encoder_layerwise_weight_reload(monkeypatch):
+    """Vision weights (including fused qkv_proj shards and biases) update
+    through `param.weight_loader` under layerwise reload at fixed addresses."""
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        record_metadata_for_reloading,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    torch.manual_seed(0)
+    model_config = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False,
+        quantization=None,
+        dtype=torch.bfloat16,
+    )
+    device = torch.device("cuda")
+    with torch.device(device):
+        enc = Inkling2VisionEncoder(CONFIG, text_hidden_size=192)
+        record_metadata_for_reloading(enc)
+
+    ckpt: dict[str, torch.Tensor] = {}
+    for name, param in enc.named_parameters():
+        vals = torch.randn(param.shape, dtype=param.dtype, device=device) * 0.05
+        if name.endswith(("ln_pre.weight", "ln_1.weight", "ln_2.weight")):
+            vals.fill_(1.0)
+        if ".self_attn.qkv_proj." in name:
+            for proj, chunk in zip(("q_proj", "k_proj", "v_proj"), vals.chunk(3, 0)):
+                ckpt[name.replace("qkv_proj", proj)] = chunk.contiguous()
+        else:
+            ckpt[name] = vals
+
+    enc.load_weights(ckpt.items())
+    process_weights_after_loading(enc, model_config, device)
+
+    grids = [(2, 3)]
+    pixels = torch.randint(-1, 256, (6, 40, 40, 3), device=device).bfloat16()
+    grid_thw = torch.tensor([(1, h, w) for h, w in grids])
+    base_out = enc(pixels, grid_thw).clone()
+    before = {n: (p.data_ptr(), p.detach().clone()) for n, p in enc.named_parameters()}
+
+    def reload_one_by_one(weights: dict[str, torch.Tensor]) -> None:
+        start_reload(enc)
+        for k, v in weights.items():
+            enc.load_weights([(k, v)])
+        finish_reload(enc, model_config, device)
+
+    reload_one_by_one(ckpt)
+    for n, p in enc.named_parameters():
+        assert p.data_ptr() == before[n][0], f"{n} moved"
+        assert torch.equal(p, before[n][1]), f"{n} changed on no-op"
+    assert torch.equal(enc(pixels, grid_thw), base_out)
+
+    updated = dict(ckpt)
+    updated["backbone.layers.0.self_attn.q_proj.weight"] = -ckpt[
+        "backbone.layers.0.self_attn.q_proj.weight"
+    ]
+    updated["backbone.layers.0.self_attn.q_proj.bias"] = (
+        ckpt["backbone.layers.0.self_attn.q_proj.bias"] + 0.5
+    )
+    updated["proj_out.weight"] = -ckpt["proj_out.weight"]
+    updated["backbone.layers.0.ls_1.gamma"] = ckpt["backbone.layers.0.ls_1.gamma"] * 2.0
+    reload_one_by_one(updated)
+    changed = {
+        "backbone.layers.0.self_attn.qkv_proj.weight",
+        "backbone.layers.0.self_attn.qkv_proj.bias",
+        "proj_out.weight",
+        "backbone.layers.0.ls_1.gamma",
+    }
+    for n, p in enc.named_parameters():
+        assert p.data_ptr() == before[n][0], f"{n} moved"
+        if n in changed:
+            assert not torch.equal(p, before[n][1]), f"{n} did not update"
+        else:
+            assert torch.equal(p, before[n][1]), f"untouched {n} changed"
+    qkv_w = enc.backbone.layers[0].self_attn.qkv_proj.weight
+    shard = qkv_w.shape[0] // 3
+    assert torch.equal(
+        qkv_w[:shard], updated["backbone.layers.0.self_attn.q_proj.weight"]
+    )
+    assert torch.equal(
+        qkv_w[shard:], before["backbone.layers.0.self_attn.qkv_proj.weight"][1][shard:]
+    )
+    assert not torch.equal(enc(pixels, grid_thw), base_out)
+
+    reload_one_by_one(ckpt)
+    assert torch.equal(enc(pixels, grid_thw), base_out)

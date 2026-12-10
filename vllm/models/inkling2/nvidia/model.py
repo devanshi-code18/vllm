@@ -756,7 +756,10 @@ class Inkling2ForConditionalGeneration(
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
+        params = {
+            name.replace(".base_layer.", "."): param
+            for name, param in self.named_parameters()
+        }
         num_layers = self.text_config.num_hidden_layers
         # Truncated models (e.g. fewer layers via hf_overrides) skip the rest.
         layer_limits = {

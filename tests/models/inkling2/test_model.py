@@ -758,3 +758,357 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+def _tiny_checkpoint_tensors(mxfp8: bool) -> dict[str, torch.Tensor]:
+    """Random checkpoint tensors for `TINY_CONFIG` (text only, NVFP4 or MXFP8)."""
+    cfg = Inkling2ModelConfig(**TINY_CONFIG["text_config"])
+    hidden, inter, vocab = cfg.hidden_size, cfg.intermediate_size, cfg.padded_vocab_size
+    heads, kv_heads, head_dim = (
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    )
+    q_size, kv_size = heads * head_dim, kv_heads * head_dim
+    d_rel, sconv_k = cfg.d_rel, cfg.sconv_kernel_size
+    num_experts = cfg.n_routed_experts
+    local_ids = set(cfg.local_layer_ids)
+    gen = torch.Generator().manual_seed(0)
+
+    def bf16(*shape: int, std: float = 0.02) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen) * std).bfloat16()
+
+    def fp32(*shape: int, std: float = 0.02) -> torch.Tensor:
+        return torch.randn(shape, generator=gen) * std
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.llm.embed.weight": bf16(vocab, hidden),
+        "model.llm.embed_norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "model.llm.unembed.weight": bf16(vocab, hidden),
+        "model.llm.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "model.llm.attn_res.output_query": fp32(1, hidden),
+    }
+    for i in range(cfg.num_hidden_layers):
+        is_local = i in local_ids
+        p = f"model.llm.layers.{i}"
+        if i > 0:
+            tensors[f"model.llm.attn_res.attn_queries.{i - 1}"] = fp32(
+                1 if is_local else 3, hidden
+            )
+        tensors[f"model.llm.attn_res.mlp_queries.{i}"] = fp32(1, hidden)
+        if is_local:
+            tensors[f"{p}.attn_norm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        else:
+            for k in ("q", "k", "v"):
+                tensors[f"{p}.{k}_input_norm.weight"] = torch.ones(
+                    hidden, dtype=torch.bfloat16
+                )
+        tensors[f"{p}.mlp_norm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        for proj, rows in (
+            ("wq_du", q_size),
+            ("wr_du", heads * d_rel),
+            ("gate_attn", q_size),
+            ("attn_sink_proj", heads),
+            ("wk_dv", kv_size),
+            ("wv_dv", kv_size),
+        ):
+            tensors[f"{p}.attn.{proj}.weight"] = bf16(rows, hidden)
+        tensors[f"{p}.attn.wo_ud.weight"] = bf16(hidden, q_size)
+        rel_extent = cfg.sliding_window_size if is_local else cfg.rel_extent
+        tensors[f"{p}.attn.rel_logits_proj.proj"] = bf16(d_rel, rel_extent)
+        tensors[f"{p}.attn.q_l2_clip.scale"] = torch.ones(
+            heads, head_dim, dtype=torch.bfloat16
+        )
+        tensors[f"{p}.attn.rel_l2_clip.scale"] = torch.ones(
+            heads, d_rel, dtype=torch.bfloat16
+        )
+        for stream in ("k_sconv", "v_sconv"):
+            if is_local:
+                tensors[f"{p}.attn.{stream}.weight"] = bf16(kv_size, 1, sconv_k)
+            else:
+                tensors[f"{p}.attn.{stream}.static_w"] = bf16(sconv_k, kv_size)
+                tensors[f"{p}.attn.{stream}.weight_proj"] = bf16(
+                    kv_heads * sconv_k, hidden
+                )
+        for stream in ("attn_sconv", "mlp_sconv"):
+            tensors[f"{p}.{stream}.weight"] = bf16(hidden, 1, sconv_k)
+        tensors[f"{p}.mlp.gate.weight"] = bf16(num_experts, hidden, std=0.05)
+        tensors[f"{p}.mlp.gate.bias"] = fp32(num_experts, std=0.01)
+        for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
+            ep = f"{p}.mlp.experts.{name}"
+            if mxfp8:
+                tensors[f"{ep}_weight"] = (
+                    torch.randn((num_experts, n, k), generator=gen)
+                    .clamp(-4, 4)
+                    .to(torch.float8_e4m3fn)
+                )
+                tensors[f"{ep}_weight_scale"] = torch.randint(
+                    120,
+                    128,
+                    (num_experts, n, k // 32),
+                    generator=gen,
+                    dtype=torch.uint8,
+                )
+            else:
+                tensors[f"{ep}_weight"] = torch.randint(
+                    0, 256, (num_experts, n, k // 2), generator=gen, dtype=torch.uint8
+                )
+                tensors[f"{ep}_weight_scale"] = (
+                    torch.rand((num_experts, n, k // 16), generator=gen) + 0.5
+                ).to(torch.float8_e4m3fn)
+                tensors[f"{ep}_weight_amax"] = (
+                    torch.rand((num_experts,), generator=gen) * 10 + 10
+                )
+                tensors[f"{ep}_weight_outer_scale_denominator"] = torch.tensor(
+                    [2688.0], dtype=torch.float32
+                )
+    return tensors
+
+
+def _snapshot_reload_state(worker) -> dict[str, tuple[int, bytes]]:
+    """Address and raw bytes of every parameter and reload-refilled tensor."""
+    model = worker.get_model()
+    snap: dict[str, tuple[int, bytes]] = {}
+
+    def record(key: str, tensor: torch.Tensor) -> None:
+        raw = tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        snap[key] = (tensor.data_ptr(), raw)
+
+    for name, param in model.named_parameters():
+        record(name.replace(".base_layer.", "."), param)
+    for i, layer in enumerate(model.model.layers):
+        record(f"layer.{i}.rel_proj_shifted", layer.attn.rel_proj_shifted)
+        humming = getattr(layer.mlp.experts, "humming", None)
+        if humming is not None:
+            record(f"layer.{i}.humming.locks", humming.locks)
+            for proj, tensors in humming.tensors.items():
+                for key, tensor in tensors.items():
+                    record(f"layer.{i}.humming.{proj}.{key}", tensor)
+    return snap
+
+
+def _reload_one_per_call(
+    worker, ckpt_path: str, only_names: list[str] | None = None
+) -> bool:
+    """Reload weights one tensor per call and return `reloads_directly(model)`."""
+    from safetensors.torch import load_file
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+    from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+    tensors = load_file(ckpt_path, device=str(worker.device))
+    names = only_names if only_names is not None else list(tensors)
+    with set_current_vllm_config(worker.vllm_config):
+        model = worker.get_model()
+        direct = reloads_directly(model)
+        start_reload(model)
+        for name in names:
+            model.load_weights([(name, tensors[name])])
+        finish_reload(model, worker.model_config, worker.device)
+    return direct
+
+
+@pytest.mark.parametrize(
+    ("reload_mode", "enable_lora"),
+    [
+        pytest.param("layerwise", False, id="layerwise"),
+        pytest.param(
+            "auto",
+            True,
+            id="auto-lora",
+            marks=pytest.mark.skipif(_is_rocm, reason="ROCm Inkling2 has no LoRA"),
+        ),
+    ],
+)
+@requires_hopper_or_blackwell
+def test_tiny_model_layerwise_weight_reload(
+    tmp_path, enable_pickle, monkeypatch, reload_mode, enable_lora
+):
+    """Layerwise reload (explicit and `auto` + LoRA) handles partial and full
+    one-tensor-per-call updates, updates `q_scale`/`r_scale` and Humming
+    experts at fixed addresses, and keeps no-op reloads bitwise identical."""
+    from safetensors.torch import save_file
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    ckpt = _tiny_checkpoint_tensors(mxfp8=_is_rocm)
+    model_path = _write_model(tmp_path, TINY_CONFIG)
+    base_ckpt = tmp_path / "model.safetensors"
+    save_file(ckpt, base_ckpt)
+
+    llm_kwargs: dict[str, Any] = {
+        "model": model_path,
+        "skip_tokenizer_init": True,
+        "tokenizer_mode": "hf",
+        "gpu_memory_utilization": 0.05,
+        "max_model_len": 2048,
+        "max_num_seqs": 4,
+        "enable_prefix_caching": False,
+        "compilation_config": {"cudagraph_capture_sizes": [1, 8]},
+        "limit_mm_per_prompt": {"image": 0},
+    }
+    if enable_lora:
+        llm_kwargs |= {"enable_lora": True, "max_loras": 1, "max_lora_rank": 8}
+
+    llm = LLM(**llm_kwargs)
+    try:
+        prompt = list(range(2, 34))
+        params = SamplingParams(
+            max_tokens=8,
+            temperature=0,
+            prompt_logprobs=0,
+            ignore_eos=True,
+            detokenize=False,
+        )
+
+        def run_eval(engine: LLM) -> tuple[tuple[int, ...], list[float]]:
+            out = engine.generate([{"prompt_token_ids": prompt}], params)[0]
+            assert out.prompt_logprobs is not None
+            lps = [
+                entry[tok].logprob
+                for tok, entry in zip(prompt[1:], out.prompt_logprobs[1:])
+                if entry is not None
+            ]
+            return tuple(out.outputs[0].token_ids), lps
+
+        base_tokens, base_lps = run_eval(llm)
+        before = llm.collective_rpc(_snapshot_reload_state)[0]
+
+        updates_dir = tmp_path / "updates"
+        updates_dir.mkdir()
+        updated = dict(ckpt)
+        updated["model.llm.embed.weight"] = -ckpt["model.llm.embed.weight"]
+        updated["model.llm.layers.0.attn.q_l2_clip.scale"] = (
+            ckpt["model.llm.layers.0.attn.q_l2_clip.scale"] * 2.0
+        )
+        updated["model.llm.layers.0.attn.rel_l2_clip.scale"] = (
+            ckpt["model.llm.layers.0.attn.rel_l2_clip.scale"] * 2.0
+        )
+        updated["model.llm.layers.0.attn.rel_logits_proj.proj"] = -ckpt[
+            "model.llm.layers.0.attn.rel_logits_proj.proj"
+        ]
+        updated["model.llm.layers.0.attn.wq_du.weight"] = -ckpt[
+            "model.llm.layers.0.attn.wq_du.weight"
+        ]
+        for proj in ("w13", "w2"):
+            w = ckpt[f"model.llm.layers.0.mlp.experts.{proj}_weight"]
+            updated[f"model.llm.layers.0.mlp.experts.{proj}_weight"] = (
+                (-w.float()).to(w.dtype) if _is_rocm else (w ^ 0xFF)
+            )
+            s = ckpt[f"model.llm.layers.0.mlp.experts.{proj}_weight_scale"]
+            updated[f"model.llm.layers.0.mlp.experts.{proj}_weight_scale"] = (
+                (s ^ 0x01) if _is_rocm else (s.float() * 0.5).to(s.dtype)
+            )
+            if not _is_rocm:
+                updated[f"model.llm.layers.0.mlp.experts.{proj}_weight_amax"] = (
+                    ckpt[f"model.llm.layers.0.mlp.experts.{proj}_weight_amax"] * 1.5
+                )
+        updated_ckpt = updates_dir / "updated.safetensors"
+        save_file(updated, updated_ckpt)
+
+        # 1. Partial one-tensor update (repro of #73114 under layerwise / LoRA).
+        used_direct = llm.collective_rpc(
+            _reload_one_per_call,
+            args=(str(updated_ckpt), ["model.llm.embed.weight"]),
+        )[0]
+        assert not used_direct
+        after_partial = llm.collective_rpc(_snapshot_reload_state)[0]
+        assert (
+            after_partial["model.embed_tokens.weight"][1]
+            != before["model.embed_tokens.weight"][1]
+        )
+        for key in before:
+            assert after_partial[key][0] == before[key][0], f"{key} moved"
+            if key != "model.embed_tokens.weight":
+                assert after_partial[key][1] == before[key][1], f"{key} changed"
+        assert run_eval(llm) != (base_tokens, base_lps)
+
+        # 2. Full no-op reload of the original checkpoint, one tensor per call.
+        llm.collective_rpc(_reload_one_per_call, args=(str(base_ckpt),))
+        after_noop = llm.collective_rpc(_snapshot_reload_state)[0]
+        assert after_noop.keys() == before.keys()
+        for key in before:
+            assert after_noop[key][0] == before[key][0], f"{key} moved"
+            assert after_noop[key][1] == before[key][1], f"{key} changed on no-op"
+        assert run_eval(llm) == (base_tokens, base_lps)
+
+        # 3. Full update touching q_scale, r_scale, rel_proj, fused qkvr, and
+        # layer 0 experts while keeping layer 1 experts and all ptrs intact.
+        llm.collective_rpc(_reload_one_per_call, args=(str(updated_ckpt),))
+        after_upd = llm.collective_rpc(_snapshot_reload_state)[0]
+        changed = {
+            "model.embed_tokens.weight",
+            "model.layers.0.attn.q_scale",
+            "model.layers.0.attn.r_scale",
+            "model.layers.0.attn.rel_logits_proj",
+            "layer.0.rel_proj_shifted",
+            "model.layers.0.attn.qkvr.weight",
+            "model.layers.0.mlp.experts.w13_weight",
+            "model.layers.0.mlp.experts.w13_weight_scale",
+            "model.layers.0.mlp.experts.w2_weight",
+            "model.layers.0.mlp.experts.w2_weight_scale",
+            "layer.0.humming.w13.weight",
+            "layer.0.humming.w13.weight_scale",
+            "layer.0.humming.w2.weight",
+            "layer.0.humming.w2.weight_scale",
+        }
+        if not _is_rocm:
+            changed |= {
+                "model.layers.0.mlp.experts.w13_weight_amax",
+                "model.layers.0.mlp.experts.w2_weight_amax",
+                "layer.0.humming.w13.weight_scale_2",
+                "layer.0.humming.w2.weight_scale_2",
+            }
+        for key in before:
+            assert after_upd[key][0] == before[key][0], f"{key} moved"
+            if key in changed:
+                assert after_upd[key][1] != before[key][1], f"{key} did not update"
+            else:
+                assert after_upd[key][1] == before[key][1], f"untouched {key} changed"
+        assert run_eval(llm) != (base_tokens, base_lps)
+
+        # Restore base checkpoint and verify bitwise parity.
+        llm.collective_rpc(_reload_one_per_call, args=(str(base_ckpt),))
+        assert run_eval(llm) == (base_tokens, base_lps)
+
+        # 4. Humming-specific partial checks (amax-only refresh and skew guards).
+        if not _is_rocm and "layer.0.humming.w13.weight" in before:
+            llm.collective_rpc(
+                _reload_one_per_call,
+                args=(
+                    str(updated_ckpt),
+                    ["model.llm.layers.0.mlp.experts.w13_weight_amax"],
+                ),
+            )
+            after_amax = llm.collective_rpc(_snapshot_reload_state)[0]
+            assert (
+                after_amax["layer.0.humming.w13.weight_scale_2"][0]
+                == before["layer.0.humming.w13.weight_scale_2"][0]
+            )
+            assert (
+                after_amax["layer.0.humming.w13.weight_scale_2"][1]
+                != before["layer.0.humming.w13.weight_scale_2"][1]
+            )
+            with pytest.raises(Exception, match="reload both together"):
+                llm.collective_rpc(
+                    _reload_one_per_call,
+                    args=(
+                        str(updated_ckpt),
+                        ["model.llm.layers.0.mlp.experts.w13_weight"],
+                    ),
+                )
+            llm.collective_rpc(_reload_one_per_call, args=(str(base_ckpt),))
+            with pytest.raises(Exception, match="reload w13 and w2 together"):
+                llm.collective_rpc(
+                    _reload_one_per_call,
+                    args=(
+                        str(updated_ckpt),
+                        [
+                            "model.llm.layers.0.mlp.experts.w13_weight",
+                            "model.llm.layers.0.mlp.experts.w13_weight_scale",
+                        ],
+                    ),
+                )
+    finally:
+        del llm
+        cleanup_dist_env_and_memory()

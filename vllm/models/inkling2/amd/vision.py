@@ -7,7 +7,7 @@ Module names mirror the checkpoint, so `model.visual.<name>` loads into
 `q_proj`/`k_proj`/`v_proj` load into one fused `qkv_proj`.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
 
 from .ops.vision import (
@@ -55,7 +56,17 @@ class Inkling2VisionAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = width // num_heads
         self.qkv_proj = _linear(width, 3 * width)
+        for param in (self.qkv_proj.weight, self.qkv_proj.bias):
+            if param is not None:
+                set_weight_attrs(param, {"weight_loader": self._load_qkv})
         self.out_proj = _linear(width, width)
+
+    @staticmethod
+    def _load_qkv(param: nn.Parameter, loaded: torch.Tensor, shard_id: int) -> None:
+        size = param.shape[0] // 3
+        default_weight_loader(
+            param.data[shard_id * size : (shard_id + 1) * size], loaded
+        )
 
     def forward(self, hidden: torch.Tensor, metadata: VisionMetadata) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
@@ -268,14 +279,15 @@ class Inkling2VisionEncoder(nn.Module):
                 if f".self_attn.{proj}." in name:
                     name = name.replace(proj, "qkv_proj")
                     param = params[name]
-                    size = param.shape[0] // 3
-                    default_weight_loader(
-                        param.data[shard * size : (shard + 1) * size], weight
+                    loader: Callable[..., None] = getattr(
+                        param, "weight_loader", default_weight_loader
                     )
+                    loader(param, weight, shard)
                     break
             else:
                 if name not in params:
                     raise ValueError(f"Unexpected vision checkpoint tensor: {name}")
-                default_weight_loader(params[name], weight)
+                param = params[name]
+                getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
         return loaded

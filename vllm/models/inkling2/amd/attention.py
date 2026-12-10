@@ -177,8 +177,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             set_weight_attrs(
                 param,
                 {
-                    "weight_loader": lambda p, w: p.data.copy_(
-                        w.narrow(0, tp_rank * p.shape[0], p.shape[0])
+                    "weight_loader": lambda param, loaded: param.data.copy_(
+                        loaded.narrow(0, tp_rank * param.shape[0], param.shape[0])
                     )
                 },
             )

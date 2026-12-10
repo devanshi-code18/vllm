@@ -27,6 +27,7 @@ from vllm.model_executor.utils import (
     refill_derived,
     replace_parameter,
     set_weight_attrs,
+    storage_view,
 )
 from vllm.platforms import current_platform
 
@@ -162,6 +163,17 @@ class Inkling2Experts(nn.Module):
             and vllm_config.kernel_config.moe_backend == "humming"
         )
         self.humming: HummingExperts | None = None
+        self._weight_dtype = weight_dtype
+        self._uses_humming = not (self.sm100 or (self.sm120 and not self.humming_nvfp4))
+        # Layerwise reload copies checkpoint-shaped tensors into the saved
+        # Humming-shaped parameters before post-load hooks run; keep the
+        # Humming storage live and restore the checkpoint view per loader call.
+        self._skip_layerwise_reload = self._uses_humming
+        if self._uses_humming:
+            for name in ("w13", "w2"):
+                for suffix in ("weight", "weight_scale"):
+                    param = getattr(self, f"{name}_{suffix}")
+                    param._ckpt_layout = (param.shape, param.stride(), param.dtype)
         if self.sm100:
             load_kernels(
                 (self.w13_weight, self.w2_weight),
@@ -189,12 +201,20 @@ class Inkling2Experts(nn.Module):
         start = self.ep_rank * self.num_experts
         self._load_full(param, loaded[start : start + self.num_experts])
 
+    @staticmethod
+    def _restore_ckpt_view(param: nn.Parameter) -> None:
+        layout = getattr(param, "_ckpt_layout", None)
+        if layout is not None and (param.shape, param.stride(), param.dtype) != layout:
+            param.data = storage_view(param.untyped_storage(), 0, *layout)
+
     def _load_weight(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
+        self._restore_ckpt_view(param)
         self._load_expert_shard(param, loaded)
         if self.sm100:
             param.data.copy_(shuffle_rows(param.data))
 
     def _load_block_scales(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
+        self._restore_ckpt_view(param)
         self._load_expert_shard(param, loaded)
         if self.sm100:
             param.data.copy_(swizzle_block_scales(shuffle_rows(param.data)))
@@ -205,8 +225,54 @@ class Inkling2Experts(nn.Module):
         copy_weight_(param.data, loaded)
 
     def process_weights_after_loading(self) -> None:
-        if self.sm100 or (self.sm120 and not self.humming_nvfp4):
+        if not self._uses_humming:
             return
+        if self.humming is not None:
+            reloaded: list[str] = []
+            for name in ("w13", "w2"):
+                weight = getattr(self, f"{name}_weight")
+                scale = getattr(self, f"{name}_weight_scale")
+                if weight.dtype == self._weight_dtype:
+                    expected = getattr(scale, "_ckpt_layout", None)
+                    if (
+                        expected is not None
+                        and (scale.shape, scale.stride(), scale.dtype) != expected
+                    ):
+                        raise RuntimeError(
+                            f"{name}_weight was reloaded without "
+                            f"{name}_weight_scale; reload both together"
+                        )
+                    reloaded.append(name)
+                else:
+                    expected_scale = self.humming.tensors[name]["weight_scale"]
+                    if (scale.shape, scale.stride(), scale.dtype) != (
+                        expected_scale.shape,
+                        expected_scale.stride(),
+                        expected_scale.dtype,
+                    ):
+                        raise RuntimeError(
+                            f"{name}_weight_scale was reloaded without "
+                            f"{name}_weight; reload both together"
+                        )
+            if not reloaded:
+                if self.nvfp4 and not self.humming_nvfp4:
+                    for name in ("w13", "w2"):
+                        amax, denominator = self.scales(name)
+                        assert amax is not None and denominator is not None
+                        global_scale = amax.data / denominator.data
+                        assert (
+                            global_scale.shape
+                            == self.humming.tensors[name]["weight_scale_2"].shape
+                        )
+                        self.humming.tensors[name]["weight_scale_2"] = refill_derived(
+                            self, f"_humming_{name}_weight_scale_2", global_scale
+                        )
+                self.humming.locks.zero_()
+                return
+            if len(reloaded) != 2:
+                raise RuntimeError(
+                    f"Only {reloaded[0]} was reloaded; reload w13 and w2 together"
+                )
         weights = {}
         for name in ("w13", "w2"):
             amax, denominator = self.scales(name)
