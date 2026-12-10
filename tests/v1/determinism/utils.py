@@ -14,6 +14,7 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 
@@ -74,6 +75,40 @@ if IS_GDN_MODEL:
     )
     for device in ("xpu", "rocm"):
         DEVICE_BACKENDS[device] = DeviceConfig(available=False, backends=[])
+
+GDN_FLASHINFER_PREFILL_SUPPORTED: bool = (
+    current_platform.is_cuda()
+    and has_flashinfer()
+    and (
+        current_platform.is_device_capability(90)
+        or (
+            (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
+            and current_platform.get_cuda_runtime_major() >= 13
+        )
+    )
+)
+GDN_FLASHINFER_BI_SUPPORTED: bool = (
+    current_platform.is_cuda()
+    and has_flashinfer()
+    and any(current_platform.is_device_capability(c) for c in (100, 103, 107))
+    and current_platform.get_cuda_runtime_major() >= 13
+)
+GDN_TEST_PREFILL_BACKEND: str | None = os.getenv("VLLM_TEST_GDN_PREFILL_BACKEND")
+GDN_LLM_KWARGS: dict = (
+    {
+        "gdn_prefill_backend": GDN_TEST_PREFILL_BACKEND,
+        **(
+            {"enable_prefix_caching": False}
+            if GDN_TEST_PREFILL_BACKEND == "flashinfer" and GDN_FLASHINFER_BI_SUPPORTED
+            else {}
+        ),
+    }
+    if IS_GDN_MODEL and GDN_TEST_PREFILL_BACKEND
+    else {}
+)
 
 # Only include backends for devices that are actually available.
 BACKENDS: list[str] = sorted(

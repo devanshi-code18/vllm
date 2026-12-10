@@ -9,6 +9,8 @@ import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    GDN_FLASHINFER_PREFILL_SUPPORTED,
+    GDN_LLM_KWARGS,
     IS_GDN_MODEL,
     TEST_MODEL,
     _extract_step_logprobs,
@@ -496,6 +498,189 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
 
 
 @skip_unsupported
+@pytest.mark.skipif(
+    not IS_GDN_MODEL or not GDN_FLASHINFER_PREFILL_SUPPORTED,
+    reason="Requires a GDN model on Hopper/SM10x/SM12x with FlashInfer",
+)
+@pytest.mark.xfail(
+    strict=True,
+    reason="https://github.com/vllm-project/vllm/issues/73173: "
+    "#69488 forces Triton/FLA under VLLM_BATCH_INVARIANT.",
+)
+@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["no_pc", "pc"])
+def test_gdn_flashinfer_prefill_bs1_vs_bsN(enable_prefix_caching):
+    """FlashInfer GDN prefill must run and match bs=1 vs bs=8 bitwise."""
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _resolve_gdn_prefill_backend,
+    )
+
+    llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=16,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=4096,
+        enable_prefix_caching=enable_prefix_caching,
+        gdn_prefill_backend="flashinfer",
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True, logprobs=5)
+    rng = random.Random(1)
+    prompts = [
+        TokensPrompt(prompt_token_ids=[rng.randrange(1000, 20000) for _ in range(n)])
+        for n in (512, 640, 777, 896, 1024, 1152, 1280, 1408)
+    ]
+    try:
+        _, active_backend = _resolve_gdn_prefill_backend(llm.llm_engine.vllm_config)
+        assert active_backend.startswith("flashinfer"), (
+            f"expected flashinfer GDN backend, got {active_backend!r}"
+        )
+        bs1 = [llm.generate([p], sp, use_tqdm=False)[0] for p in prompts]
+        bsn = llm.generate(prompts, sp, use_tqdm=False)
+        mismatches = []
+        for idx, (o1, on) in enumerate(zip(bs1, bsn)):
+            lp1, t1 = _extract_step_logprobs(o1)
+            lpn, tn = _extract_step_logprobs(on)
+            assert lp1 is not None and lpn is not None
+            if t1 != tn or not torch.equal(lp1, lpn):
+                mismatches.append(idx)
+        assert not mismatches, f"FlashInfer GDN bs1 vs bs8 diverged on {mismatches}"
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN preemption batch invariance")
+@pytest.mark.xfail(
+    strict=True,
+    reason="https://github.com/vllm-project/vllm/issues/73173: "
+    "recomputation after preemption diverges from recurrent GDN decode.",
+)
+def test_gdn_preemption_batch_invariance():
+    """Mid-decode preemption must match an unpreempted bs=1 run bitwise."""
+    from vllm.v1.metrics.reader import Counter
+
+    rng = random.Random(2)
+    prompts = [
+        TokensPrompt(prompt_token_ids=[rng.randrange(1000, 20000) for _ in range(32)])
+        for _ in range(8)
+    ]
+    sp = SamplingParams(temperature=0.0, max_tokens=800, ignore_eos=True, logprobs=5)
+    gdn_backend = "flashinfer" if GDN_FLASHINFER_PREFILL_SUPPORTED else "auto"
+    gmu = float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5"))
+
+    base_llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=16,
+        gpu_memory_utilization=gmu,
+        max_model_len=4096,
+        enable_prefix_caching=False,
+        gdn_prefill_backend=gdn_backend,
+    )
+    try:
+        baseline = [
+            _extract_step_logprobs(base_llm.generate([p], sp, use_tqdm=False)[0])
+            for p in prompts
+        ]
+    finally:
+        with contextlib.suppress(Exception):
+            base_llm.llm_engine.engine_core.shutdown()
+
+    preempt_llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=16,
+        gpu_memory_utilization=gmu,
+        max_model_len=4096,
+        enable_prefix_caching=False,
+        gdn_prefill_backend=gdn_backend,
+        num_gpu_blocks_override=30,
+        disable_log_stats=False,
+    )
+    try:
+        outputs = preempt_llm.generate(prompts, sp, use_tqdm=False)
+        preemptions = sum(
+            m.value
+            for m in preempt_llm.get_metrics()
+            if isinstance(m, Counter) and m.name == "vllm:num_preemptions"
+        )
+        assert preemptions > 0, "expected KV preemption to occur"
+        mismatches = []
+        for idx, ((base_lp, base_toks), out) in enumerate(zip(baseline, outputs)):
+            lp, toks = _extract_step_logprobs(out)
+            assert base_lp is not None and lp is not None
+            if toks != base_toks or not torch.equal(lp, base_lp):
+                mismatches.append(idx)
+        assert not mismatches, (
+            f"preempted GDN batch diverged from bs=1 on prompts {mismatches}"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            preempt_llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN non-64 prefill chunk splits")
+@pytest.mark.xfail(
+    strict=True,
+    reason="https://github.com/vllm-project/vllm/issues/73173: "
+    "Triton/FLA GDN enforces 64-token prefill chunk alignment.",
+)
+def test_gdn_non_64_prefill_splits():
+    """Prefill chunks split at non-64 boundaries must match unchunked prefill."""
+    rng = random.Random(3)
+    prompts = [
+        TokensPrompt(prompt_token_ids=[rng.randrange(1000, 20000) for _ in range(n)])
+        for n in (137, 211, 299, 353)
+    ]
+    sp = SamplingParams(temperature=0.0, max_tokens=32, ignore_eos=True, logprobs=5)
+    gdn_backend = "flashinfer" if GDN_FLASHINFER_PREFILL_SUPPORTED else "auto"
+    gmu = float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5"))
+
+    # max_num_batched_tokens=100 with max_num_seqs=48 is rejected whenever
+    # prefill_chunk_alignment == 64 (min budget = 64 + 48 = 112), and when
+    # alignment == 1 splits each prompt at 100 / 200 / 300 tokens.
+    chunked_llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=48,
+        gpu_memory_utilization=gmu,
+        max_model_len=4096,
+        max_num_batched_tokens=100,
+        enable_prefix_caching=False,
+        gdn_prefill_backend=gdn_backend,
+    )
+    try:
+        chunked_outputs = [
+            _extract_step_logprobs(out)
+            for out in chunked_llm.generate(prompts, sp, use_tqdm=False)
+        ]
+    finally:
+        with contextlib.suppress(Exception):
+            chunked_llm.llm_engine.engine_core.shutdown()
+
+    ref_llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=8,
+        gpu_memory_utilization=gmu,
+        max_model_len=4096,
+        max_num_batched_tokens=4096,
+        enable_prefix_caching=False,
+        gdn_prefill_backend=gdn_backend,
+    )
+    try:
+        mismatches = []
+        for idx, (p, (lp, toks)) in enumerate(zip(prompts, chunked_outputs)):
+            ref_lp, ref_toks = _extract_step_logprobs(
+                ref_llm.generate([p], sp, use_tqdm=False)[0]
+            )
+            assert lp is not None and ref_lp is not None
+            if toks != ref_toks or not torch.equal(lp, ref_lp):
+                mismatches.append(idx)
+        assert not mismatches, f"non-64 prefill splits diverged on prompts {mismatches}"
+    finally:
+        with contextlib.suppress(Exception):
+            ref_llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
 @pytest.mark.parametrize(
     "backend",
     BACKENDS,
@@ -759,10 +944,11 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 
 @skip_unsupported
-@pytest.mark.skipif(
+@pytest.mark.xfail(
     IS_GDN_MODEL,
-    reason="GDN decodes with a recurrent kernel and prefills with a chunked "
-    "one; batch invariance does not make the two bitwise equal.",
+    strict=True,
+    reason="https://github.com/vllm-project/vllm/issues/73173: GDN Triton/FLA "
+    "recurrent decode diverges from chunked prefill.",
 )
 @pytest.mark.parametrize(
     "backend",
@@ -789,6 +975,16 @@ def test_decode_logprobs_match_prefill_logprobs(
     random.seed(seed)
     tp_size = int(os.getenv("VLLM_TEST_TP_SIZE", "1"))
 
+    gdn_extra = (
+        {
+            "gpu_memory_utilization": float(
+                os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")
+            ),
+            **GDN_LLM_KWARGS,
+        }
+        if IS_GDN_MODEL
+        else {}
+    )
     llm = LLM(
         model=TEST_MODEL,
         tensor_parallel_size=tp_size,
@@ -796,6 +992,7 @@ def test_decode_logprobs_match_prefill_logprobs(
         max_model_len=8192,
         dtype="auto",
         attention_config={"backend": backend},
+        **gdn_extra,
     )
 
     # Use a few test prompts
@@ -1184,11 +1381,12 @@ def LLM_with_max_seqs(
     kernel_config: dict | None = None,
     max_num_batched_tokens: int | None = None,
     enable_prefix_caching: bool = False,
+    **extra_llm_kwargs,
 ) -> LLM:
     """Helper to construct an LLM with a specific max_num_seqs (batch-size limit)
     using the high-level v1 LLM API, while constraining memory usage.
     """
-    extra_kwargs: dict = {}
+    extra_kwargs: dict = dict(extra_llm_kwargs)
     if kernel_config is not None:
         extra_kwargs["kernel_config"] = kernel_config
     if max_num_batched_tokens is not None:
