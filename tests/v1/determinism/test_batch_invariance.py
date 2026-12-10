@@ -9,6 +9,7 @@ import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    GDN_FLASHINFER_BI_SUPPORTED,
     GDN_FLASHINFER_PREFILL_SUPPORTED,
     GDN_LLM_KWARGS,
     IS_GDN_MODEL,
@@ -546,9 +547,11 @@ def test_gdn_flashinfer_prefill_bs1_vs_bsN(enable_prefix_caching):
 @skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN preemption batch invariance")
 @pytest.mark.xfail(
+    not GDN_FLASHINFER_BI_SUPPORTED,
     strict=True,
     reason="https://github.com/vllm-project/vllm/issues/73173: "
-    "recomputation after preemption diverges from recurrent GDN decode.",
+    "recomputation after preemption diverges from recurrent GDN decode "
+    "outside SM100/103/107 FlashInfer batch-invariant GDN.",
 )
 def test_gdn_preemption_batch_invariance():
     """Mid-decode preemption must match an unpreempted bs=1 run bitwise."""
@@ -615,9 +618,11 @@ def test_gdn_preemption_batch_invariance():
 @skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN non-64 prefill chunk splits")
 @pytest.mark.xfail(
+    not GDN_FLASHINFER_BI_SUPPORTED,
     strict=True,
     reason="https://github.com/vllm-project/vllm/issues/73173: "
-    "Triton/FLA GDN enforces 64-token prefill chunk alignment.",
+    "Triton/FLA GDN enforces 64-token prefill chunk alignment outside "
+    "SM100/103/107 FlashInfer batch-invariant GDN.",
 )
 def test_gdn_non_64_prefill_splits():
     """Prefill chunks split at non-64 boundaries must match unchunked prefill."""
@@ -940,10 +945,15 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 @skip_unsupported
 @pytest.mark.xfail(
-    IS_GDN_MODEL,
+    IS_GDN_MODEL
+    and not (
+        GDN_FLASHINFER_BI_SUPPORTED
+        and GDN_LLM_KWARGS.get("gdn_prefill_backend") == "flashinfer"
+    ),
     strict=True,
     reason="https://github.com/vllm-project/vllm/issues/73173: GDN Triton/FLA "
-    "recurrent decode diverges from chunked prefill.",
+    "recurrent decode diverges from chunked prefill; pass "
+    "VLLM_TEST_GDN_PREFILL_BACKEND=flashinfer on SM100/103/107.",
 )
 @pytest.mark.parametrize(
     "backend",

@@ -1047,6 +1047,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
     - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
@@ -1062,6 +1063,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
     - VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s tests/v1/determinism/test_batch_invariance.py -k 'bs1_vs_bsN or ragged_chunked_prefill or gdn'
+    - VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B VLLM_TEST_GDN_PREFILL_BACKEND=flashinfer pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_decode_logprobs_match_prefill_logprobs
   mirror:
     amd:
       label: ":amd: (MI355) Batch Invariance"

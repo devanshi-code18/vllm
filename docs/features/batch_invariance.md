@@ -169,7 +169,14 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 For Qwen GDN layers (Qwen3-Next, Qwen3.5, Qwen3.6), `VLLM_BATCH_INVARIANT=1`
 uses FlashInfer's GDN prefill kernel with context parallelism disabled
 (`use_cp=False`) on Hopper and Blackwell (SM90, SM10.x, SM12.x) when FlashInfer
-is available, and falls back to Triton/FLA otherwise.
+is available, and falls back to Triton/FLA otherwise. On Blackwell
+(SM100/103/107, CUDA 13, bf16, 128/128 heads), passing
+`--gdn-prefill-backend flashinfer` with `--no-enable-prefix-caching` selects
+FlashInfer's batch-invariant GDN class (`gdn.bf16.c64`) for both prefill and
+decode so decoded logprobs match full prefill bitwise, preemption is invariant,
+and prefill chunks can split at arbitrary non-64 boundaries (it keeps its own
+state pool outside the KV cache and does not support prefix caching, KV
+transfer, or data parallelism).
 
 !!! warning
     Batch invariance under tensor parallelism is not yet supported for all-reduces whose size isn't a multiple of 16 bytes, for example a hidden size that isn't a multiple of 8 in fp16/bf16. Such tensors can switch between NCCL and custom all-reduce depending on batch size. All validated models meet this requirement.

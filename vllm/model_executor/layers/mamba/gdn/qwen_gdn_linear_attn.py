@@ -3,8 +3,10 @@
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
 import functools
+import importlib.util
 import itertools
 import os
+import weakref
 from collections.abc import Callable
 from types import ModuleType
 from typing import Literal
@@ -98,7 +100,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -144,6 +146,21 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
     )
 
 logger = init_logger(__name__)
+
+# FlashInfer batch-invariant GDN: the open-tail stash shared by all layers, and
+# the per-slot side buffers its pool keeps (flashinfer/batch_invariant/gdn/pool.py).
+_FLASHINFER_BI_STASH: dict[tuple, tuple[torch.Tensor, ...]] = {}
+_FLASHINFER_BI_SIDE = (
+    "state_bf16",
+    "cnt",
+    "ring_l",
+    "ring_b",
+    "kn",
+    "m_rows",
+    "x_rows",
+    "vks_rows",
+    "nv_rows",
+)
 
 
 @functools.cache
@@ -333,10 +350,39 @@ def _hip_gdn_unsupported_reasons(
     return reasons
 
 
+def _flashinfer_bi_supported(vllm_config: VllmConfig) -> bool:
+    """FlashInfer's batch-invariant GDN class: SM100/103/107, CUDA 13, bf16."""
+    text_config = vllm_config.model_config.hf_text_config
+    if not (
+        has_flashinfer()
+        and any(current_platform.is_device_capability(c) for c in (100, 103, 107))
+        and current_platform.get_cuda_runtime_major() >= 13
+        and vllm_config.model_config.dtype == torch.bfloat16
+        and getattr(text_config, "linear_key_head_dim", None) == 128
+        and getattr(text_config, "linear_value_head_dim", None) == 128
+    ):
+        return False
+    try:
+        return (
+            importlib.util.find_spec("flashinfer.batch_invariant.gdn.pool") is not None
+        )
+    except ModuleNotFoundError:
+        return False
+
+
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
 ) -> tuple[
-    str, Literal["triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "hip"]
+    str,
+    Literal[
+        "triton",
+        "flashinfer",
+        "flashinfer_bi",
+        "cutedsl",
+        "aiter_flydsl",
+        "sycl",
+        "hip",
+    ],
 ]:
     """Resolve GDN prefill backend.
 
@@ -501,6 +547,21 @@ def _resolve_gdn_prefill_backend(
         supports_flashinfer = head_v_dim == 128
 
     if envs.VLLM_BATCH_INVARIANT:
+        # Opt-in on SM100/103/107: FlashInfer's batch-invariant GDN class
+        # unifies prefill and decode arithmetic in its own per-request pool.
+        if backend == "flashinfer" and _flashinfer_bi_supported(vllm_config):
+            if (
+                not vllm_config.cache_config.enable_prefix_caching
+                and vllm_config.kv_transfer_config is None
+                and vllm_config.parallel_config.data_parallel_size == 1
+            ):
+                return backend, "flashinfer_bi"
+            logger.info_once(
+                "FlashInfer batch-invariant GDN class (gdn.bf16.c64) requires "
+                "prefix caching, KV transfer, and data parallelism to be "
+                "disabled; using FlashInfer prefill (use_cp=False) with "
+                "Triton decode."
+            )
         # FlashInfer's non-CP prefill (use_cp=False) is per-request; fall back
         # to Triton/FLA when FlashInfer is unavailable or another backend was
         # requested.
@@ -547,6 +608,7 @@ def _log_gdn_backend_decision(
 
     chosen = {
         "flashinfer": "FlashInfer",
+        "flashinfer_bi": "FlashInfer batch-invariant",
         "cutedsl": "CuteDSL",
         "aiter_flydsl": "AITER FlyDSL",
         "hip": "HIP",
@@ -1155,6 +1217,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
                 "ReplaySSM with GDN_ATTN layers."
             )
+        self.use_flashinfer_bi = self.gdn_prefill_backend == "flashinfer_bi"
+        self._flashinfer_bi_pool: torch.Tensor | None = None
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
         ):
@@ -1221,8 +1285,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         return self._checkpoint_alignment
 
     def get_prefill_chunk_alignment(self) -> int:
-        # The FLA chunks start at each prefill chunk's first token.
-        return FLA_CHUNK_SIZE if envs.VLLM_BATCH_INVARIANT else 1
+        # FLA and non-BI FlashInfer prefill chunks start at each chunk's first
+        # token; FlashInfer's batch-invariant class tracks prefix_lens per slot.
+        return (
+            FLA_CHUNK_SIZE
+            if envs.VLLM_BATCH_INVARIANT and not self.use_flashinfer_bi
+            else 1
+        )
 
     @functools.cached_property
     def _exports_checkpoints(self) -> bool:
@@ -1910,6 +1979,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self._prefill_kernels_warmed_up:
             return
         self._prefill_kernels_warmed_up = True
+        if self.use_flashinfer_bi:
+            # Allocate the pool while profiling, so the KV cache is sized around it.
+            self._flashinfer_bi_get_pool(qkv_or_qkvz.device)
+            return
         if self._exports_checkpoints:
             # Size the workspace while profiling; it is locked afterwards.
             current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
@@ -2528,6 +2601,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
+        if self.use_flashinfer_bi:
+            assert mixed_qkv_non_spec is not None and spec_sequence_masks is None
+            self._forward_core_flashinfer_bi(
+                mixed_qkv_non_spec, a, b, core_attn_out, attn_metadata
+            )
+            return
+
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
         # Split mixed non-spec-decode+prefill to process independently
@@ -2872,6 +2952,175 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         elif not prefill_in_place:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+
+    def _flashinfer_bi_get_pool(self, device: torch.device) -> torch.Tensor:
+        """The class's fp32 pool: slot 0 for padding, then one per request index.
+
+        Created at the first forward (the profile run), with the class's state
+        next to it, by one prefill into slot 0 that leaves an open tail.
+        """
+        from flashinfer import chunk_gated_delta_rule
+        from flashinfer.batch_invariant.gdn.pool import get_pool
+
+        if self._flashinfer_bi_pool is not None:
+            return self._flashinfer_bi_pool
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "FlashInfer's batch-invariant GDN pool must be created by an "
+                "eager forward, not inside a CUDA graph capture."
+            )
+        num_k_heads = self.num_k_heads // self.tp_size
+        num_v_heads = self.num_v_heads // self.tp_size
+        num_slots = self.vllm_config.scheduler_config.max_num_seqs + 1
+        allocated_before = torch.accelerator.memory_allocated(device) / 2**30
+        pool = self._flashinfer_bi_alloc(num_slots, num_k_heads, num_v_heads, device)
+        # One stash of open-tail rows serves every layer: a layer builds its
+        # tails' cached rows right after its own prefill (see the end of
+        # _forward_core_flashinfer_bi), before the next layer stashes.
+        stash_key = (device, num_slots, num_k_heads, num_v_heads)
+        gdn_pool = get_pool(pool, num_k_heads)
+        assert "_hist" in vars(gdn_pool)
+        gdn_pool._hist = _FLASHINFER_BI_STASH.get(stash_key)
+        n = 65
+        qk = torch.full((n, num_k_heads, self.head_k_dim), 0.1, device=device)
+        v = torch.full((n, num_v_heads, self.head_v_dim), 0.1, device=device)
+        gate = torch.full((n, num_v_heads), -0.1, device=device)
+        chunk_gated_delta_rule(
+            qk.bfloat16(),
+            qk.bfloat16(),
+            v.bfloat16(),
+            gate,
+            gate.neg().contiguous(),
+            initial_state=pool,
+            state_indices=torch.zeros(1, dtype=torch.int32, device=device),
+            cu_seqlens=torch.tensor([0, n], dtype=torch.int32, device=device),
+            cu_seqlens_cpu=[0, n],
+            use_qk_l2norm_in_kernel=True,
+            gate_domain="log",
+            batch_invariant=True,
+        )
+        gdn_pool.rebuild(pool)
+        if stash_key not in _FLASHINFER_BI_STASH:
+            assert gdn_pool._hist is not None
+            _FLASHINFER_BI_STASH[stash_key] = gdn_pool._hist
+            # Released with the first layer's pool.
+            weakref.finalize(
+                pool.untyped_storage(), _FLASHINFER_BI_STASH.pop, stash_key, None
+            )
+        logger.info_once(
+            "FlashInfer batch-invariant GDN pool: %d slots per layer, %.2f GiB "
+            "per layer with its side state.",
+            num_slots,
+            torch.accelerator.memory_allocated(device) / 2**30 - allocated_before,
+        )
+        self._flashinfer_bi_pool = pool
+        return pool
+
+    def _flashinfer_bi_alloc(
+        self,
+        num_slots: int,
+        num_k_heads: int,
+        num_v_heads: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """The fp32 pool, with FlashInfer's side buffers moved into one block."""
+        from flashinfer.batch_invariant.gdn.pool import get_pool
+
+        pool = torch.zeros(
+            num_slots,
+            num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            dtype=torch.float32,
+            device=device,
+        )
+        gdn_pool = get_pool(pool, num_k_heads)
+        tensors = {k for k, v in vars(gdn_pool).items() if isinstance(v, torch.Tensor)}
+        assert tensors == {*_FLASHINFER_BI_SIDE, "zero_prefix", "_no_out"}, tensors
+        side = [getattr(gdn_pool, name) for name in _FLASHINFER_BI_SIDE]
+        offsets = list(
+            itertools.accumulate((round_up(t.nbytes, 256) for t in side), initial=0)
+        )
+        block = torch.empty(offsets[-1], dtype=torch.uint8, device=device)
+        for name, t, offset in zip(_FLASHINFER_BI_SIDE, side, offsets):
+            view = block[offset : offset + t.nbytes].view(t.dtype).view(t.shape)
+            setattr(gdn_pool, name, view.copy_(t))
+        return pool
+
+    def _forward_core_flashinfer_bi(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> None:
+        """Every token through FlashInfer's batch-invariant class `gdn.bf16.c64`.
+
+        A token's row is the row of the one-call prefill of its sequence, however
+        the sequence was split into steps and whatever shares a step.
+        """
+        from flashinfer import chunk_gated_delta_rule
+        from flashinfer.batch_invariant.gdn.pool import get_pool
+
+        num_k_heads = self.num_k_heads // self.tp_size
+        pool = self._flashinfer_bi_get_pool(mixed_qkv.device)
+        all_slots = attn_metadata.flashinfer_bi_slots
+        assert all_slots is not None
+        assert attn_metadata.non_spec_query_start_loc is not None
+        decode_only = attn_metadata.num_prefills == 0
+        if decode_only:
+            # A decode call has one token per row (padded rows included).
+            num_rows = min(attn_metadata.num_actual_tokens, all_slots.numel())
+            num_tokens = num_rows
+        else:
+            cu_seqlens_cpu = attn_metadata.flashinfer_bi_cu_seqlens_cpu
+            assert cu_seqlens_cpu is not None
+            num_tokens = cu_seqlens_cpu[-1]
+            num_rows = len(cu_seqlens_cpu) - 1
+        slots = all_slots[:num_rows]
+        q, k, v, g, beta = fused_post_conv_prep(
+            conv_output=mixed_qkv[:num_tokens],
+            a=a[:num_tokens],
+            b=b[:num_tokens],
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=num_k_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=False,
+            beta_scale=self.beta_scale,
+        )
+        kwargs = dict(
+            initial_state=pool,
+            state_indices=slots,
+            cu_seqlens=attn_metadata.non_spec_query_start_loc[: num_rows + 1],
+            use_qk_l2norm_in_kernel=True,
+            gate_domain="log",
+            output=core_attn_out[:num_tokens],
+            batch_invariant=True,
+        )
+        if decode_only:
+            # One launch, nothing read on the host. Padded rows share slot 0.
+            chunk_gated_delta_rule(q, k, v, g, beta, **kwargs)
+            return
+        new_rows = attn_metadata.flashinfer_bi_new_rows
+        if new_rows is not None:
+            pool.index_fill_(0, slots.index_select(0, new_rows).long(), 0)
+        chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            prefix_lens=attn_metadata.flashinfer_bi_prefix_lens_cpu,
+            **kwargs,
+        )
+        # Build the open tails' cached rows now, eagerly: a decode step replayed
+        # from a CUDA graph can follow this prefill, and the next layer stashes
+        # into the same shared stash.
+        get_pool(pool, num_k_heads).rebuild(pool)
 
     def _split_conv_output(
         self, conv_output: torch.Tensor
